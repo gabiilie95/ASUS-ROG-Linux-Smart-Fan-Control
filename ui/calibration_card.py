@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBox
 
 from charts import STATUS
 
-QUICK_MINUTES, FULL_MINUTES = "30-50", "60-120"
+QUICK_MINUTES, FULL_MINUTES = "40-80", "95-195"       # tools/autotune.py PRESETS
 
 
 def check_items(state, profile, ac, speakers_free, usb_found, usb_name):
@@ -149,12 +149,14 @@ class CalibrationCard(QGroupBox):
             self.title.setText("Finish setup: calibrate the fans for this laptop" if calibration is None
                                else "Calibrate the fans again")
             self.text.setText(
-                "Auto-tune heats the laptop by itself. At each heat level it starts with the fans as quiet as "
-                "they go, waits until the board has warmed up, and raises the fans step by step until audio "
-                "is clean. Then it shows the fan table it proposes before anything is written. Quick (about "
-                f"{QUICK_MINUTES} min) tests three heat levels with coarser steps, like the first hand "
-                f"calibration. Full (about {FULL_MINUTES} min) tests four levels with finer steps and more "
-                "tries at moving air away from the whiny middle fan. Both are loud.")
+                "Auto-tune heats the laptop by itself, from light desktop work to heavy gaming, and reads "
+                "from the SSDs meanwhile, because they share the chipset with USB audio. At each heat level "
+                "it starts with the fans as quiet as they go, waits until the board has warmed up, and "
+                "raises the fans step by step until audio is clean. Then it shows the fan table it proposes "
+                f"before anything is written. Quick (about {QUICK_MINUTES} min) tests four heat levels with "
+                f"coarser steps, like the first hand calibration. Full (about {FULL_MINUTES} min) tests six "
+                "levels with finer steps and more tries at moving air away from the whiny middle fan. Both "
+                "are loud.")
             self.later.setText("Close" if self.expanded else "Not now")
             lines = []
             for ok, text, required in checks:

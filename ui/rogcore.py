@@ -716,12 +716,13 @@ AUTOTUNE_PRESETS = ("quick", "full")
 AUTOTUNE_USB = "Volt 2"     # autotune.py's default USB audio interface (ALSA card name)
 
 
-def autotune_args(output, mic=None, preset="full", usb=True):
-    """`usb` False runs without a USB audio interface: only the internal stall counter judges."""
+def autotune_args(output, mic=None, preset="full", usb=True, io=True):
+    """`usb` False runs without a USB audio interface: only the internal stall counter judges.
+    `io` False runs without chipset load (SSD reads), to compare."""
     if preset not in AUTOTUNE_PRESETS:
         raise ValueError("Unknown auto-tune preset")
     args = ["-IB", os.path.join(TOOLS, "autotune.py"), "--panel-json", "--out", str(output), "--preset", preset]
-    return args + (["--mic", mic] if mic else []) + ([] if usb else ["--no-usb"])
+    return args + (["--mic", mic] if mic else []) + ([] if usb else ["--no-usb"]) + ([] if io else ["--no-io"])
 
 
 def usb_audio_card(name=AUTOTUNE_USB, cards="/proc/asound/cards"):

@@ -519,7 +519,7 @@ class MainWindow(QMainWindow):
     def start_calibration(self, kind):
         """The Overview's setup buttons: run auto-tune from the Calibrate tab, where it can be followed."""
         self.tabs.setCurrentWidget(self.cal_scroll)
-        self.cal_tab.start_autotune(kind)
+        self.cal_tab.start_autotune(kind, setup=True)
 
     def show_settings(self):
         self.tabs.setCurrentWidget(self.settings_scroll)

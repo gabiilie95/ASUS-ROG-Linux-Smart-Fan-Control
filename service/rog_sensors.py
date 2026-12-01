@@ -3,6 +3,7 @@ import ctypes as ct
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from collections import defaultdict
@@ -54,6 +55,80 @@ def board_temps(root=Path("/sys/class/hwmon")):
     for key, (_, value) in zip(("ssd1_c", "ssd2_c"), sorted(ssds)):
         out[key] = value
     return out
+
+
+NVME_DISK = re.compile(r"nvme\d+n\d+$")      # whole disks only: no partitions (nvme0n1p2)
+IO_TOTALS = ("disk_read_mbps", "disk_write_mbps", "net_rx_mbps", "net_tx_mbps")
+
+
+def disk_counters(path=Path("/proc/diskstats")):
+    """{disk: (bytes read, bytes written)} for the NVMe disks; sectors are 512 bytes."""
+    out = {}
+    for line in (read(path) or "").splitlines():
+        parts = line.split()
+        try:
+            if NVME_DISK.match(parts[2]):
+                out[parts[2]] = (int(parts[5]) * 512, int(parts[9]) * 512)
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
+def net_counters(path=Path("/proc/net/dev"), netroot=Path("/sys/class/net")):
+    """{interface: (bytes received, bytes sent)} for the network hardware: interfaces with a device
+    behind them. Virtual ones (lo, bridges, containers, VPN tunnels) would count the same traffic
+    again and never cross the chipset themselves. `netroot` None keeps every interface but lo."""
+    out = {}
+    for line in (read(path) or "").splitlines():
+        name, colon, rest = line.partition(":")
+        name = name.strip()
+        parts = rest.split()
+        try:
+            if colon and name != "lo" and (netroot is None or (netroot / name / "device").exists()):
+                out[name] = (int(parts[0]), int(parts[8]))
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
+class IoRates:
+    """Disk and network traffic per sampling interval, in MB/s (10^6 bytes). On the G814JZ both
+    SSDs, Wi-Fi and Ethernet sit behind the chipset, beside the USB controller, so this is the
+    chipset's other traffic at the moment of a drop. Logged and reported only."""
+    def __init__(self, diskstats=Path("/proc/diskstats"), netdev=Path("/proc/net/dev"),
+                 netroot=Path("/sys/class/net")):
+        self.paths = diskstats, netdev, netroot
+        self.previous = None
+
+    def sample(self, now):
+        """dict(disk={name: [read, write]}, net={name: [rx, tx]}, plus the IO_TOTALS). A device that
+        just appeared, or whose counter went backwards (reset, wrap), has no rate for this sample;
+        a total is None when no device has one."""
+        counters = disk_counters(self.paths[0]), net_counters(self.paths[1], self.paths[2])
+        prev, self.previous = self.previous, (now, counters)
+        dt = now - prev[0] if prev else 0
+        out = {}
+        for kind, current, old in zip(("disk", "net"), counters, prev[1] if prev else ({}, {})):
+            rates = {}
+            for name, values in sorted(current.items()):
+                deltas = [new - before for new, before in zip(values, old.get(name, ()))]
+                rates[name] = [round(d / dt / 1e6, 2) if dt > 0 and d >= 0 else None for d in deltas] \
+                    or [None, None]
+            out[kind] = rates
+        for i, key in enumerate(IO_TOTALS):
+            values = [pair[i % 2] for pair in out["disk" if i < 2 else "net"].values()
+                      if pair[i % 2] is not None]
+            out[key] = round(sum(values), 2) if values else None
+        return out
+
+
+def io_summary(io):
+    """The drop report's two fields: per-disk read/write and total network rx/tx, in MB/s."""
+    def show(v):
+        return "-" if v is None else f"{round(v, 1):g}"
+    io = io or {}
+    disks = ",".join(f"{name}:{show(r)}/{show(w)}" for name, (r, w) in (io.get("disk") or {}).items())
+    return dict(disk_mbps=disks or "-", net_mbps=f"{show(io.get('net_rx_mbps'))}/{show(io.get('net_tx_mbps'))}")
 
 
 class Rapl:

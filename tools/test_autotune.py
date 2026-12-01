@@ -20,6 +20,9 @@ spec.loader.exec_module(at)
 spec = importlib.util.spec_from_file_location("gpuload", HERE / "gpuload.py")
 gl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gl)
+spec = importlib.util.spec_from_file_location("ioload", HERE / "ioload.py")
+il = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(il)
 sys.path.insert(0, str(HERE.parent / "service"))
 import rog_fand as fand  # noqa: E402
 
@@ -153,6 +156,41 @@ class SteppingTest(unittest.TestCase):
         t.run()
         self.assertFalse(t.steps[0]["stalled"])
 
+    def test_usb_drop_after_the_minimum_settling_decides_the_step(self):
+        kw = dict(ladder=at.QUICK_LADDER, light_soak_min_s=600, light_soak_s=900)
+        # A light level's long soak at the quietest floors: a drop five minutes in ends it at once.
+        m = FakeMachine({0: 0})
+        m.usb_at = {300.0}
+        t = tuner(m, "0:1", **kw)
+        t.run()
+        soak = t.steps[0]
+        self.assertTrue(soak["soak"] and soak["stalled"] and soak["early"])
+        self.assertEqual((soak["settle_s"], soak["usb_drops"], soak["mean"]), (300, 1, 0.0))
+        self.assertEqual(t.results[0]["floors"], [0, 0, 50], "the fans go up one step, which is clean")
+        # Any other step too: here the first louder step, 130 s into its own settling.
+        m = FakeMachine({80: 60})
+        t = tuner(m, "80:2", ladder=at.QUICK_LADDER)
+        m.usb_at = {120.0 + 130.0}      # the quiet step is decided at 120 s by its stall rate
+        t.run()
+        self.assertEqual([(s["floors"], s["early"], s["usb_drops"]) for s in t.steps[:2]],
+                         [([0, 0, 0], True, 0), ([0, 0, 50], True, 1)])
+        self.assertEqual(t.results[0]["floors"], [25, 30, 60])
+        # Before the minimum settling a drop is a start-up artefact (load starting, streams settling).
+        m = FakeMachine({0: 0})
+        m.usb_at = {100.0}
+        t = tuner(m, "0:1", **kw)
+        t.run()
+        self.assertEqual((t.steps[0]["stalled"], t.steps[0]["early"], t.steps[0]["settle_s"]), (False, False, 600))
+        # While the board is cooling the drop may be left over from the hotter moment before: not
+        # decided early, and outside the judged window it does not count.
+        m = FakeMachine({0: 0})
+        m.usb_at = {300.0}
+        m.override = lambda machine: dict(board_c=80 - machine.clock / 60)       # 1 C/min down
+        t = tuner(m, "0:1", **kw)
+        t.run()
+        self.assertEqual((t.steps[0]["stalled"], t.steps[0]["early"], t.steps[0]["settle_s"]), (False, False, 900))
+        self.assertEqual(t.results[0]["floors"], [0, 0, 0])
+
     def test_threshold_is_more_than_one_stall_per_second(self):
         window = [dict(stalls_per_s=1.0, usb_drops=0)] * 60
         self.assertFalse(at.judge(window)["stalled"])
@@ -195,8 +233,8 @@ class ThermalMachine(FakeMachine):
     and its floor; the middle fan counts double. The saved curve runs the fans fast only when the
     GPU is hot, so light load with quiet floors heats the board more than heavy load does."""
     STALL_C = 70.0
-    BASE = {40: (20, 20, 30), 80: (30, 30, 40), 150: (90, 95, 95)}
-    HEAT = {40: 45, 80: 80, 150: 120}
+    BASE = {0: (15, 15, 25), 25: (18, 18, 28), 40: (20, 20, 30), 80: (30, 30, 40), 150: (90, 95, 95)}
+    HEAT = {0: 30, 25: 38, 40: 45, 80: 80, 150: 120}
 
     def __init__(self, board=50.0, tau=180.0):
         super().__init__({})
@@ -226,7 +264,8 @@ class HeatSoakTest(unittest.TestCase):
     def quick(self, machine, **kw):
         q = at.PRESETS["quick"]
         kw = dict(dict(ladder=q["ladder"], settle_s=q["settle"], settle_max_s=q["settle_max"],
-                       soak_s=q["soak"], judge_s=q["judge"], rebalance=q["rebalance"]), **kw)
+                       soak_s=q["soak"], judge_s=q["judge"], rebalance=q["rebalance"],
+                       light_soak_min_s=q["light_soak_min"], light_soak_s=q["light_soak"]), **kw)
         return tuner(machine, q["levels"], **kw)
 
     def test_light_load_needs_more_than_heavy(self):
@@ -236,22 +275,25 @@ class HeatSoakTest(unittest.TestCase):
         m = ThermalMachine()
         t = self.quick(m)
         table = t.run()
-        r40, r80, r150 = t.results
-        self.assertEqual((r40["floors"], r150["floors"]), ([0, 0, 0], [0, 0, 0]))
+        idle, r40, r80, r150 = t.results
+        self.assertEqual((idle["floors"], r40["floors"], r150["floors"]), ([0, 0, 0], [0, 0, 0], [0, 0, 0]))
+        first = t.steps[0]
+        self.assertTrue(first["soak"] and first["settled"] and first["settle_s"] == 600,
+                        "the light level holds its soak 10 minutes although the board settled sooner")
         self.assertGreaterEqual(r80["floors"][2], 60, "light load needs the middle fan")
-        quiet80 = [s for s in t.steps if s["level"] == 2][0]
+        quiet80 = [s for s in t.steps if s["level"] == 3][0]
         self.assertTrue(quiet80["soak"] and quiet80["stalled"],
                         "the heat soak at quiet floors finds the light-load stall")
         # Floors never fall as power rises: the heavy row keeps the light-load floors.
         self.assertEqual(table, [{"min_gpu_w": 0, "floors": [0, 0, 0]},
                                  {"min_gpu_w": 35, "floors": r80["floors"]}])
-        self.assertLess(m.clock / 60, 50, "the quick run's estimate (about 30-50 minutes)")
+        self.assertTrue(40 <= m.clock / 60 <= 80, "the quick run's estimate (about 40-80 minutes)")
 
     def test_cooling_stalls_are_not_decided_early(self):
         m = ThermalMachine()
         t = self.quick(m, rebalance=())
         t.run()
-        cleared = [s for s in t.steps if s["level"] == 2][-1]
+        cleared = [s for s in t.steps if s["level"] == 3][-1]
         self.assertEqual(cleared["floors"], [50, 50, 70])
         self.assertFalse(cleared["stalled"] or cleared["early"],
                          "stalls left over from the quieter step fade while the board cools")
@@ -271,6 +313,33 @@ class HeatSoakTest(unittest.TestCase):
         t.run()
         self.assertEqual((t.steps[0]["settle_s"], t.steps[0]["settled"]), (480, False),
                          "a board still heating at the limit is judged anyway")
+
+    def test_light_levels_hold_a_longer_soak(self):
+        kw = dict(ladder=at.QUICK_LADDER, light_soak_min_s=600, light_soak_s=900)
+        m = ThermalMachine()
+        t = tuner(m, "0:1,25:1,40:2", **kw)
+        t.run()
+        idle, light, heavier = t.steps
+        self.assertEqual([(s["settle_s"], s["settled"]) for s in (idle, light)], [(600, True)] * 2,
+                         "GPU 25 W and below: held the minimum although the board settled sooner")
+        self.assertLess(heavier["settle_s"], 480, "other levels keep the usual soak")
+        m = ThermalMachine(board=20.0, tau=3000.0)       # still heating after 15 min
+        t = tuner(m, "0:1", **kw)
+        t.run()
+        self.assertEqual((t.steps[0]["settle_s"], t.steps[0]["settled"]), (900, False), "up to the light limit")
+        # A light level that stalls is still decided early, and its later steps settle as usual.
+        m = FakeMachine({0: 60})
+        t = tuner(m, "0:1", **kw)
+        t.run()
+        self.assertTrue(t.steps[0]["early"] and t.steps[0]["settle_s"] == 120 and t.steps[0]["soak"])
+        self.assertEqual((t.steps[1]["floors"], t.steps[1]["stalled"]), ([0, 0, 50], False))
+        self.assertLessEqual(t.steps[1]["settle_s"], 240)
+        with self.assertRaisesRegex(ValueError, "light soak"):
+            tuner(FakeMachine({0: 0}), "0:1", light_soak_min_s=900, light_soak_s=600)
+        # Without the two settings a light level soaks like any other (older callers).
+        t = tuner(ThermalMachine(), "0:1", ladder=at.QUICK_LADDER)
+        t.run()
+        self.assertLess(t.steps[0]["settle_s"], 480)
 
     def test_settling_helpers(self):
         flat = [(t, dict(board_c=60.0, dimm_a_c=None)) for t in range(0, 122, 2)]
@@ -382,7 +451,33 @@ class QuieterMixTest(unittest.TestCase):
         rows = list(csv.DictReader(io.StringIO(",".join(at.COLUMNS) + "\n" + t.csv.getvalue())))
         self.assertTrue(rows and all(r["lan_c"] == "61.5" and r["dimm_a_c"] == "58.0" and r["ssd1_c"] == ""
                                      for r in rows))
-        self.assertEqual(at.COLUMNS[-len(at.core.BOARD_TEMPS):], at.core.BOARD_TEMPS)
+        self.assertEqual(at.COLUMNS[-len(at.core.BOARD_TEMPS) - 4:-4], at.core.BOARD_TEMPS)
+
+    def test_chipset_traffic_in_the_log_and_results(self):
+        m = FakeMachine({0: 0, 80: 215})
+        m.override = lambda machine: dict(disk_read_mbps=398.0 if machine.level.gpu_w else 402.5,
+                                          disk_write_mbps=0.1, net_mbps=1.5)
+        events = []
+        t = tuner(m, "80:2,0:1:250", events=events)
+        t.run()
+        self.assertEqual(at.COLUMNS[-4:], ("io_target_mbps", "disk_read_mbps", "disk_write_mbps", "net_mbps"))
+        rows = list(csv.DictReader(io.StringIO(",".join(at.COLUMNS) + "\n" + t.csv.getvalue())))
+        self.assertEqual({(r["target_gpu_w"], r["io_target_mbps"], r["disk_read_mbps"], r["disk_write_mbps"],
+                           r["net_mbps"]) for r in rows},
+                         {("0.0", "250.0", "402.5", "0.1", "1.5"), ("80.0", "0", "398.0", "0.1", "1.5")})
+        self.assertEqual([s["disk_read_mbps"] for s in t.steps if not s["stalled"]], [402.5, 398.0],
+                         "each step keeps the judged window's mean read rate")
+        self.assertEqual([r["io_mbps"] for r in t.results], [250.0, 0])
+        levels = [e for e in events if e["kind"] == "level"]
+        self.assertEqual([e["message"] for e in levels],
+                         ["Level 1 of 2 (GPU idle, SSD 250 MB/s), CPU 1 thread in bursts",
+                          "Level 2 of 2 (GPU 80 W), CPU 2 threads"])
+        self.assertEqual([(e["io_mbps"], e["light"]) for e in levels], [(250.0, True), (0, False)])
+        # A machine that reports no rates (an older sensor module) leaves the columns empty.
+        t = tuner(FakeMachine({80: 0}), "80:2")
+        t.run()
+        self.assertIsNone(t.steps[0]["disk_read_mbps"])
+        self.assertTrue(t.csv.getvalue().splitlines()[0].endswith(",0,,,"))
 
     def test_switch_off(self):
         m = MiddleHeavyMachine({120: 270})
@@ -403,29 +498,50 @@ class QuieterMixTest(unittest.TestCase):
         self.assertTrue(set(at.QUICK_LADDER) <= set(at.LADDER) | {(100, 100, 100)},
                         "quick steps are full-ladder steps, so both runs compare")
         quick = at.PRESETS["quick"]
-        self.assertEqual([lv.gpu_w for lv in at.parse_levels(quick["levels"])], [40, 80, 150],
-                         "coolest first; a low level keeps idle quiet")
+        self.assertEqual([lv.gpu_w for lv in at.parse_levels(quick["levels"])], [0, 40, 80, 150],
+                         "coolest first; desktop work without GPU load, then a low level")
+        self.assertEqual([(lv.gpu_w, lv.cpu_threads) for lv in at.parse_levels(at.LEVELS)],
+                         [(0, 1), (25, 1), (40, 2), (80, 2), (120, 3), (160, 4)])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(at.main(["--plan", "--preset", "quick"]), 0)
         text = out.getvalue()
-        self.assertIn("Preset: quick (about 30-50 minutes", text)
+        self.assertIn("Preset: quick (about 40-80 minutes", text)
         self.assertIn("climbed from quiet to loud: 0/0/0  0/0/50", text)
         self.assertIn("soaks up to 480 s", text)
-        self.assertIn("Steps settle 120-240 s, then are judged on the next 90 s; stops after 75 minutes", text)
-        self.assertIn("GPU 40 W + 2 CPU threads, GPU 80 W + 2 CPU threads, GPU 150 W", text)
+        self.assertIn("Steps settle 120-240 s, then are judged on the next 90 s; stops after 100 minutes", text)
+        self.assertIn("Light levels (GPU 25 W or less) soak at least 600 s and up to 900 s.", text)
+        self.assertIn("GPU idle + 1 CPU thread in bursts + SSD 400 MB/s, GPU 40 W + 2 CPU threads + SSD 400 MB/s, "
+                      "GPU 80 W + 2 CPU threads + SSD 400 MB/s, GPU 150 W", text)
         self.assertIn("move 10 points from the middle fan", text)
         self.assertIn("up to 1 extra step per level", text)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(at.main(["--plan", "--preset", "quick", "--settle", "150", "--levels", "100:2"]), 0)
         self.assertIn("Steps settle 150-240 s", out.getvalue(), "explicit options win")
-        self.assertIn("Levels (coolest first): GPU 100 W + 2 CPU threads", out.getvalue())
+        self.assertIn("Levels (coolest first): GPU 100 W + 2 CPU threads + SSD 400 MB/s\n", out.getvalue())
+        self.assertNotIn("Light levels", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(at.main(["--plan", "--preset", "quick", "--no-io", "--levels", "0:1,40:2:150",
+                                      "--light-soak-min", "300", "--light-soak", "400"]), 0)
+        self.assertIn("GPU idle + 1 CPU thread in bursts, GPU 40 W + 2 CPU threads + SSD 150 MB/s\n", out.getvalue(),
+                      "--no-io is the default rate 0; a level's own rate still applies")
+        self.assertIn("soak at least 300 s and up to 400 s", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(at.main(["--plan", "--io-mbps", "0"]), 0)
+        self.assertIn("Chipset load: off", out.getvalue())
+        self.assertNotIn("SSD 400", out.getvalue())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(at.main(["--plan"]), 0)
-        self.assertIn("Preset: full (about 60-120 minutes", out.getvalue())
-        self.assertIn("Steps settle 180-360 s, then are judged on the next 120 s; stops after 180", out.getvalue())
+        self.assertIn("Preset: full (about 95-195 minutes", out.getvalue())
+        self.assertIn("Steps settle 180-360 s, then are judged on the next 120 s; stops after 240", out.getvalue())
+        self.assertIn("soak at least 900 s and up to 1200 s", out.getvalue())
+        for bad in (["--light-soak-min", "1300"], ["--io-mbps", "3001"], ["--io-mbps", "-1"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                at.main(["--plan", *bad])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             at.main(["--plan", "--settle", "300", "--settle-max", "200"])
 
@@ -476,7 +592,14 @@ class TableAndInputTest(unittest.TestCase):
 
     def test_levels_and_ladder(self):
         self.assertEqual([lv.gpu_w for lv in at.parse_levels("160:4,40:2")], [40, 160])
-        for bad in ("", "160", "160:4,160:2", "300:4", "160:-1", "a:b"):
+        levels = at.parse_levels("160:4,0:1:250,25:1:0,40:2", 400)
+        self.assertEqual([(lv.gpu_w, lv.cpu_threads, lv.io_mbps, lv.light) for lv in levels],
+                         [(0, 1, 250, True), (25, 1, 0, True), (40, 2, 400, False), (160, 4, 400, False)])
+        self.assertEqual([lv.describe() for lv in levels],
+                         ["GPU idle, SSD 250 MB/s", "GPU 25 W", "GPU 40 W, SSD 400 MB/s", "GPU 160 W, SSD 400 MB/s"])
+        self.assertEqual(at.parse_levels("40:2")[0].io_mbps, 0)
+        for bad in ("", "160", "160:4,160:2", "300:4", "160:-1", "a:b", "5:1", "0:1:3001", "0:1:-1", "0:1:x",
+                    "0:1:400:1", "0:1,0:2", "0:1:nan"):
             with self.subTest(levels=bad), self.assertRaises(ValueError):
                 at.parse_levels(bad)
         self.assertEqual(at.parse_ladder("100,100,100;0,0,0"), [(100, 100, 100), (0, 0, 0)])
@@ -555,6 +678,90 @@ class HardwareTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "GPU load generator stopped .exit 1.: CUDA failed"):
             self.hw.check_loads()
         self.hw.loads = []
+        # SSD reads that find nowhere to read from are a warning; the run and the other loads go on.
+        notes = []
+        self.hw.report = lambda kind, message, **v: notes.append((kind, message))
+        cpu, ssd = Proc(None), Proc(at.IO_NO_TARGET, "No SSD target: no NVMe filesystem\n")
+        ssd.stdin = io.BytesIO()
+        self.hw.loads, self.hw.ssd = [("CPU", cpu)], ssd
+        self.hw.check_loads()
+        self.hw.check_loads()
+        self.assertEqual(notes, [("warning", "No SSD reads in this run (No SSD target: no NVMe filesystem). "
+                                             "It continues without them.")])
+        self.assertEqual((self.hw.loads, self.hw.ssd, self.hw.ssd_off), ([("CPU", cpu)], None, True))
+        self.assertTrue(ssd.err.closed and ssd.stdin.closed)
+        with patch.object(self.hw, "spawn") as spawn:
+            self.hw.set_io(400)
+        spawn.assert_not_called()       # not tried again at every level
+        self.hw.loads, self.hw.ssd = [], Proc(1, "Reading in /x failed\n")
+        self.hw.ssd.stdin = io.BytesIO()
+        with self.assertRaisesRegex(RuntimeError, "SSD load generator stopped .exit 1.: Reading in /x failed"):
+            self.hw.check_loads()
+        self.hw.ssd = None
+
+    def test_loads_started_per_level(self):
+        class Proc:
+            def __init__(self):
+                self.err, self.stdin = io.StringIO(), io.BytesIO()
+
+        def spawn(argv, name, stdin=None):
+            spawned.append((name, argv, stdin))
+            return Proc()
+        spawned, ended = [], []
+        self.hw.loadgen = Path("loadgen")
+        self.hw.bound_s = 900
+        with patch.object(self.hw, "spawn", side_effect=spawn), patch.object(at, "end", side_effect=ended.append):
+            self.hw.start_load(at.Level(40, 2))
+            self.assertEqual([name for name, *_ in spawned], ["gpu", "cpu"])
+            self.assertIsNone(self.hw.ssd, "no SSD reads wanted yet: ioload is not started")
+            del spawned[:]
+            self.hw.start_load(at.Level(0, 1, 400))
+            # GPU 0: no GPU load at all. Light: the CPU works in bursts. SSD reads: one ioload, told
+            # the level's rate on its standard input.
+            self.assertEqual([name for name, *_ in spawned], ["cpu", "ssd"])
+            self.assertEqual(spawned[0][1], ["loadgen", "cpu", "1", "900", "0.5", "2000"])
+            self.assertEqual(spawned[1][1][2:], [str(HERE / "ioload.py"), "--control", "--mbps", "0", "--seconds",
+                                                 "900", "--max-ssd-c", "75", "--json"])
+            self.assertEqual(spawned[1][2], at.subprocess.PIPE)
+            ssd = self.hw.ssd
+            self.assertEqual(ssd.stdin.getvalue(), b"400\n", "started idle, then told the level's rate")
+            del spawned[:], ended[:]
+            self.hw.start_load(at.Level(80, 2))
+            self.assertEqual(len(ended), 1, "the previous level's CPU load ends")
+            self.assertIs(self.hw.ssd, ssd, "the SSD reader stays, so its files are written once per run")
+            self.assertEqual(ssd.stdin.getvalue(), b"400\n0\n0\n", "a level without SSD reads idles it")
+            self.assertEqual([name for name, *_ in spawned], ["gpu", "cpu"])
+            self.assertEqual(spawned[0][1][3:5], ["--watts", "80"])
+            self.assertEqual(spawned[1][1], ["loadgen", "cpu", "2", "900"], "heavier levels stay steady")
+            del spawned[:]
+            self.hw.start_load(at.Level(25, 0, 1500))
+            self.assertEqual([name for name, *_ in spawned], ["gpu"])
+            self.assertTrue(ssd.stdin.getvalue().endswith(b"0\n1500\n"))
+            self.hw.stop_load()
+            self.assertTrue(ssd.stdin.getvalue().endswith(b"1500\n0\n") and self.hw.ssd is ssd and ssd not in ended)
+            ssd.stdin.write = unittest.mock.Mock(side_effect=BrokenPipeError)
+            self.hw.set_io(100)         # a reader that has gone is check_loads' business, not an error here
+            self.hw.close()
+        self.assertEqual((ssd in ended, self.hw.ssd, self.hw.loads), (True, None, []), "closing ends the SSD reader")
+        self.assertTrue(ssd.err.closed)
+
+    def test_sample_measures_disk_and_network(self):
+        class Rates:
+            def sample(self, now):
+                return dict(disk={}, net={}, disk_read_mbps=401.5, disk_write_mbps=0.2, net_rx_mbps=1.25,
+                            net_tx_mbps=None)
+        hw = at.Hardware(self.stop, counter=False, usb_name=None)
+        self.addCleanup(hw.close)
+        self.assertIsNotNone(hw.io, "the service's sensor module provides the rates")
+        hw.io = Rates()
+        with patch.object(at.cal, "gpu", return_value=(50, 20.0)), patch.object(at.cal, "zone", return_value=60.0), \
+                patch.object(at.core, "read_fans", return_value=dict.fromkeys(("cpu_rpm", "gpu_rpm", "mid_rpm"), 2000)), \
+                patch.object(at.core, "board_temps", return_value={}), patch.object(at, "mains_online", return_value=True):
+            s = hw.sample()
+            self.assertEqual((s["disk_read_mbps"], s["disk_write_mbps"], s["net_mbps"]), (401.5, 0.2, 1.25))
+            hw.io = None        # an older installed sensor module: no rates, no error
+            s = hw.sample()
+            self.assertEqual((s["disk_read_mbps"], s["net_mbps"]), (None, None))
 
     def test_mains_detection(self):
         with tempfile.TemporaryDirectory() as tmp:
