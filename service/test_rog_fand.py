@@ -321,11 +321,55 @@ class SensorTest(unittest.TestCase):
             usb = dict(audio_active=True, devices=[dict(skipped=3)])
             log.add("2026-11-19T12:00:00.000+00:00", dict(gpu_w=100, board_c=60), (35, 40, 70), usb,
                     dict(sensors.BOARD_TEMPS and {k: 50.0 for k in sensors.BOARD_TEMPS}, lan_c=51.5))
-            log.add("2026-11-19T12:00:02.000+00:00", dict(gpu_w=100, board_c=60), (35, 40, 70), usb)
+            log.add("2026-11-19T12:00:02.000+00:00", dict(gpu_w=100, board_c=60), (35, 40, 70), usb,
+                    rates=dict(disk={}, net={}, disk_read_mbps=812.5, disk_write_mbps=3.0, net_rx_mbps=1.25,
+                               net_tx_mbps=None))
             header, first, second = next(Path(tmp).glob("*.csv")).read_text().splitlines()
-        self.assertTrue(header.endswith(",".join(sensors.BOARD_TEMPS)))
+        self.assertTrue(header.endswith(",".join(sensors.BOARD_TEMPS + sensors.IO_TOTALS)))
         self.assertIn("51.5", first.split(","))
-        self.assertTrue(second.endswith("," * len(sensors.BOARD_TEMPS)), "absent readings are empty")
+        self.assertTrue(first.endswith("," * len(sensors.IO_TOTALS)), "absent readings are empty")
+        self.assertTrue(second.endswith("," * len(sensors.BOARD_TEMPS) + "812.5,3.0,1.25,"))
+
+    def test_io_rates_from_fake_proc(self):
+        disk = "{:4d} {:7d} {} 100 0 {} 50 200 0 {} 60 0 70 80 0 0 0 0\n"
+        net = ("Inter-|   Receive                                                |  Transmit\n"
+               " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n")
+        iface = "{:>6}: {} 10 0 0 0 0 0 0 {} 20 0 0 0 0 0 0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, dev = Path(tmp) / "diskstats", Path(tmp) / "net"
+            def write(disks, nets):
+                stats.write_text("".join(disk.format(259, i, name, r, w) for i, (name, r, w) in enumerate(disks))
+                                 + "garbage line\n")
+                dev.write_text(net + "".join(iface.format(*n) for n in nets))
+            netroot = Path(tmp) / "class-net"
+            for name in ("wlan0", "enp1s0", "lo"):      # tun0 has no device behind it: virtual
+                (netroot / name / "device").mkdir(parents=True)
+            rates = sensors.IoRates(stats, dev, netroot)
+            # Sectors are 512 bytes. Partitions, other disk types, lo and virtual interfaces are left out.
+            write([("nvme0n1", 0, 0), ("nvme0n1p1", 5, 5), ("sda", 9, 9), ("nvme1n1", 1000, 1000)],
+                  [("lo", 500, 500), ("wlan0", 0, 0), ("enp1s0", 10**6, 0)])
+            first = rates.sample(100.0)
+            self.assertEqual(first["disk"], {"nvme0n1": [None, None], "nvme1n1": [None, None]})
+            self.assertEqual(first["net"], {"enp1s0": [None, None], "wlan0": [None, None]})
+            self.assertEqual([first[k] for k in sensors.IO_TOTALS], [None] * 4, "no rate before a second sample")
+            # 2 s later: 3,125,000 sectors read = 1600 MB -> 800 MB/s; nvme1n1 is gone, nvme2n1 is new.
+            write([("nvme0n1", 3125000, 15625), ("nvme2n1", 7, 7)],
+                  [("lo", 9999, 9999), ("wlan0", 2500000, 500000), ("enp1s0", 500, 0), ("tun0", 1, 1)])
+            second = rates.sample(102.0)
+            self.assertEqual(second["disk"], {"nvme0n1": [800.0, 4.0], "nvme2n1": [None, None]})
+            # enp1s0's receive counter went backwards (reset): no rate for it, the rest still counts.
+            self.assertEqual(second["net"], {"enp1s0": [None, 0.0], "wlan0": [1.25, 0.25]})
+            self.assertIn("tun0", sensors.net_counters(dev, None), "without a sysfs root every interface counts")
+            self.assertEqual([second[k] for k in sensors.IO_TOTALS], [800.0, 4.0, 1.25, 0.25])
+            self.assertEqual(sensors.io_summary(second), dict(disk_mbps="nvme0n1:800/4,nvme2n1:-/-",
+                                                              net_mbps="1.2/0.2"))
+            # The same instant twice (no elapsed time) and unreadable files give no rates, no error.
+            self.assertEqual(rates.sample(102.0)["disk"]["nvme0n1"], [None, None])
+            stats.unlink()
+            dev.unlink()
+            gone = rates.sample(104.0)
+            self.assertEqual((gone["disk"], gone["net"], gone["disk_read_mbps"]), ({}, {}, None))
+        self.assertEqual(sensors.io_summary(None), dict(disk_mbps="-", net_mbps="-/-"))
 
     def test_reference_capture(self):
         counts = sensors.UsbCounts()
@@ -475,6 +519,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual((self.path / "status.json").stat().st_mode & 0o777, 0o644)
         self.assertEqual(status["floors"]["mid"], 90)
         self.assertEqual(set(status["board_temps"]), set(sensors.BOARD_TEMPS))
+        self.assertEqual(set(status["io"]), {"disk", "net", *sensors.IO_TOTALS})
         self.assertEqual(status["table"], CFG["table"])
         learning = status["learning"]
         self.assertEqual((learning["cell"], learning["gpu_band"], learning["board_band"]), ("50|65", [50, 110], [65, 75]))
@@ -491,6 +536,8 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("cell=50|65 in_cell_s=0 drops=2 gpu_w=70 smoothed_gpu_w=70 cpu_w=20 board_c=70 "
                       "cpu_c=55 gpu_c=60 rpm=3000/3100/4000 floors=35/40/70 level=0->30 bad=0 "
                       "target=55/50/70 profile=performance dimm_a_c=", report[0])
+        self.assertRegex(report[0], r" wifi_c=\S+ disk_mbps=\S+ net_mbps=\S+/\S+$")
+        self.assertEqual(report[0].count("\n"), 0)
         self.assertFalse(self.actuator.receipt.exists())
         self.assertEqual(self.command.call_args_list[-4].args[0][-1],
                          ",".join(f"{t}c:{p}" for t,p in BASE["cpu"]))
@@ -1100,12 +1147,19 @@ class LearningTest(unittest.TestCase):
                               drops=12 if t else 0, board=values["board_c"])
         self.assertEqual(event, "USB drop boost")
         board = dict(dict.fromkeys(sensors.BOARD_TEMPS), dimm_a_c=52.5, ssd1_c=41.9)
+        io = dict(disk={"nvme0n1": [812.04, 3.0], "nvme1n1": [0.0, None]}, net={"wlan0": [1.21, 0.3]},
+                  disk_read_mbps=812.04, disk_write_mbps=3.0, net_rx_mbps=1.21, net_tx_mbps=0.3)
         self.assertEqual(
-            fand.drop_report(values, board, p.last_boost),
+            fand.drop_report(values, board, p.last_boost, io),
             "drop conditions: cell=0|0 in_cell_s=1242 drops=12 gpu_w=18.2 smoothed_gpu_w=18.2 cpu_w=31 "
             "board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/- floors=0/0/0 level=0->30 bad=0 "
-            "target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=-")
-        self.assertIn("profile=- ", fand.drop_report({}, {}, p.last_boost) + " ")
+            "target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=- "
+            "disk_mbps=nvme0n1:812/3,nvme1n1:0/- net_mbps=1.2/0.3")
+        report = fand.drop_report({}, {}, p.last_boost)
+        self.assertIn("profile=- ", report)
+        self.assertTrue(report.endswith(" disk_mbps=- net_mbps=-/-"), "no I/O reading yet")
+        # Still one "key=value" per space-separated field.
+        self.assertTrue(all("=" in field for field in report.removeprefix("drop conditions: ").split(" ")))
 
     def plant(self, policy, start, seconds, limit=110, gpu=15, board=50, audio_from=0):
         """A fake chipset: packets drop while the three floors together are under `limit`."""

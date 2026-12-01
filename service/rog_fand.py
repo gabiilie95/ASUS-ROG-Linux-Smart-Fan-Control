@@ -25,7 +25,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-from rog_sensors import BOARD_TEMPS, FANS, PROFILE, Sensors, UsbMonitor, board_temps, read
+from rog_sensors import (BOARD_TEMPS, FANS, IO_TOTALS, PROFILE, IoRates, Sensors, UsbMonitor, board_temps,
+                         io_summary, read)
 
 VERSION = 1
 RUN = Path("/run/rog-fand")
@@ -587,9 +588,10 @@ class Policy:
         return self.ramp.step([min(100, v) for v in target], now, cfg, board, mode_changed), event
 
 
-def drop_report(values, board, info):
+def drop_report(values, board, info, rates=None):
     """One journal line with the conditions of a drop boost (`info` is Policy.last_boost), so a
-    stutter can be traced to its load, temperatures and airflow afterwards."""
+    stutter can be traced to its load, temperatures, airflow and chipset traffic (`rates`, from
+    IoRates: disk_mbps is read/write per SSD, net_mbps is received/sent) afterwards."""
     def show(v):
         if isinstance(v, (list, tuple)):
             return "/".join(show(x) for x in v)
@@ -599,7 +601,7 @@ def drop_report(values, board, info):
                   cpu_w=values.get("cpu_w"), board_c=values.get("board_c"), cpu_c=values.get("cpu_c"),
                   gpu_c=values.get("gpu_c"), rpm=[values.get(fan + "_rpm") for fan in FANS],
                   floors=info["floors"], level="->".join(show(v) for v in info["level"]), bad=info["bad"],
-                  target=info["target"], profile=values.get("profile"), **board)
+                  target=info["target"], profile=values.get("profile"), **board, **io_summary(rates))
     return "drop conditions: " + " ".join(f"{k}={show(v)}" for k, v in fields.items())
 
 
@@ -811,8 +813,9 @@ class SampleCsv:
     def __init__(self):
         self.minute = self.path = self.buffer = self.writer = None
 
-    def add(self, timestamp, sensors, floors, usb, board=None):
+    def add(self, timestamp, sensors, floors, usb, board=None, rates=None):
         board = board or dict.fromkeys(BOARD_TEMPS)
+        rates = rates or {}
         minute = timestamp[:16]
         if self.minute != minute:
             self.minute = minute
@@ -820,10 +823,10 @@ class SampleCsv:
             self.buffer = io.StringIO()
             self.writer = csv.writer(self.buffer)
             self.writer.writerow(["t", *sensors, "cpu_floor", "gpu_floor", "mid_floor",
-                                  "audio_active", "skipped", *BOARD_TEMPS])
+                                  "audio_active", "skipped", *BOARD_TEMPS, *IO_TOTALS])
         self.writer.writerow([timestamp[11:19], *sensors.values(), *floors, usb["audio_active"],
                               sum(d["skipped"] for d in usb["devices"]),
-                              *(board.get(k) for k in BOARD_TEMPS)])
+                              *(board.get(k) for k in BOARD_TEMPS), *(rates.get(k) for k in IO_TOTALS)])
         atomic_write(self.path, self.buffer.getvalue())
 
 
@@ -865,6 +868,7 @@ def run_service(dry, duration):
         mode_path = init_mode(cfg)
     policy = Policy(cfg, memory)
     sensors = Sensors()
+    io_rates = IoRates()
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
@@ -895,6 +899,7 @@ def run_service(dry, duration):
             values = sensors.sample(now)
             # Logged and reported only: missing ones are not problems and never force the fallback.
             board = board_temps()
+            rates = io_rates.sample(now)       # disk and network traffic since the last sample
             usb = usbmon.snapshot(time.monotonic())
             profile = values["profile"]
             if profile != last_profile:
@@ -932,7 +937,7 @@ def run_service(dry, duration):
                 degraded=degraded, mode=mode, controlled=controlled, board=values.get("board_c"))
             if boost:
                 event(boost)
-                logging.info("%s", drop_report(values, board, policy.last_boost))
+                logging.info("%s", drop_report(values, board, policy.last_boost, rates))
             for note in memory.notes:
                 event(note)
             memory.notes.clear()
@@ -978,7 +983,7 @@ def run_service(dry, duration):
                 last_decision = decision
             status = dict(version=VERSION, t=timestamp, elapsed_s=round(now-start, 2),
                           dry_run=dry, mode=mode, invalid_mode=last_mode_error is not None,
-                          controlled=controlled, profiles=cfg["profiles"], board_temps=board,
+                          controlled=controlled, profiles=cfg["profiles"], board_temps=board, io=rates,
                           sensors=values, unavailable=problems, degraded=degraded, heat_w=rounded(policy.heat),
                           smoothed_gpu_w=rounded(policy.gpu), floors=dict(zip(FANS, floors)), table=cfg["table"],
                           applied=applied, manual_control=manual_control, margins=policy.margins,
@@ -988,7 +993,7 @@ def run_service(dry, duration):
             else:
                 atomic_write(RUN / "status.json", json.dumps(status) + "\n", 0o644)
             if samples:
-                samples.add(timestamp, values, floors, usb, board)
+                samples.add(timestamp, values, floors, usb, board, rates)
             stop.wait(max(0, min(now + 2, until) - time.monotonic()))
     finally:
         stop.set()

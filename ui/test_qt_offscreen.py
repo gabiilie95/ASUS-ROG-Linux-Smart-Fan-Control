@@ -257,11 +257,23 @@ def autotune_tests(w):
     w.tabs.setCurrentIndex(4)
     cal.preset.setCurrentText(fan_calibration.AUTOTUNE)
     check(not cal.form.isRowVisible(cal.seconds) and not cal.form.isRowVisible(cal.custom)
-          and "60-120" in cal.description.text(), "auto-tune hides step settings and explains the run")
+          and "95-195" in cal.description.text(), "auto-tune hides step settings and explains the run")
+    check("reads from the SSDs" in cal.description.text() and "two light levels" in cal.description.text()
+          and cal.form.isRowVisible(cal.chipset) and cal.chipset.isChecked()
+          and cal.chipset.text() == "Chipset load (SSD reads)",
+          "auto-tune explains the light levels and SSD reads; chipset load is on by default")
     with patch.object(core, "log_dir", return_value=logs):
         cal.start.click()
-    check("autotune.py" in cal.message.text() and "--panel-json" in cal.message.text() and cal.process is None,
-          "auto-tune dry run only previews the command")
+    check("autotune.py" in cal.message.text() and "--panel-json" in cal.message.text() and cal.process is None
+          and "--no-io" not in cal.message.text(), "auto-tune dry run only previews the command")
+    cal.chipset.setChecked(False)
+    with patch.object(core, "log_dir", return_value=logs):
+        cal.start.click()
+    check(cal.message.text().endswith("--no-io"), "chipset load off: auto-tune runs with --no-io")
+    cal.chipset.setChecked(True)
+    cal.preset.setCurrentText("Heavy")
+    check(not cal.form.isRowVisible(cal.chipset), "the chipset load option only shows for auto-tune")
+    cal.preset.setCurrentText(fan_calibration.AUTOTUNE)
     cal.dry_run = False
     quiet = dict(sound_device_busy=False, manual_fan_problem=None, log_dir=logs)
     with contextlib.ExitStack() as stack:
@@ -281,13 +293,16 @@ def autotune_tests(w):
         with open(out, 'w') as f:
             f.write('t,level\\n12:00:00,1\\n')
         table = %s
-        for e in [dict(kind='level', message='Level 1 of 1 (GPU 160 W), CPU 4 threads', index=1, total=1),
+        for e in [dict(kind='level', message='Level 1 of 1 (GPU 160 W, SSD 400 MB/s), CPU 4 threads', index=1,
+                       total=1),
+                  dict(kind='warning', message='No SSD reads in this run. It continues without them.'),
+                  dict(kind='warning', message='No SSD reads in this run. It continues without them.'),
                   dict(kind='step', message='Level 1 of 1 · fans 100/100/100 %%', level=1, index=1, rung=0),
                   dict(kind='sample', message='Level 1 · 62 s', elapsed=62, phase='judge', run_s=600,
                        progress=0.3, row={}),
                   dict(kind='result', message='r', name='Level 1 · 0/0/0 %%', samples=60, mean=2.5,
                        peak=4.0, watts=159.0, usb_drops=3, stalled=True, settle_s=720.0, settled=False,
-                       board_c=80.05, fan_rpm=[5400, 5900, 5800]),
+                       board_c=80.05, fan_rpm=[5400, 5900, 5800], disk_read_mbps=398.6),
                   dict(kind='result', message='r', name='Level 1 · 35/40/70 %%', samples=60, mean=0.0,
                        peak=0.0, watts=159.0, usb_drops=0, stalled=False, settle_s=180.0, settled=True,
                        board_c=78.0, fan_rpm=[5500, 6000, None]),
@@ -312,12 +327,17 @@ def autotune_tests(w):
         cal.start.click()
         check(wait_for(lambda: cal.process is None), "auto-tune child finished")
         row = lambda r: [cal.results.item(r, c).text() for c in range(cal.results.columnCount())]
-        check(cal.results.columnCount() == 10 and cal.results.rowCount() == 2
-              and row(0)[5:] == ["12.0 min · not steady", "80", "5400 / 5900 / 5800", "3", "stalls"]
-              and row(1)[5:] == ["3.0 min", "78", "5500 / 6000 / —", "0", "clean"],
-              "auto-tune steps show settling, board, fan speeds, USB drops and the verdict (%s)" % row(0))
+        check(cal.results.columnCount() == 11 and cal.results.rowCount() == 2
+              and row(0)[5:] == ["12.0 min · not steady", "80", "5400 / 5900 / 5800", "399", "3", "stalls"]
+              and row(1)[5:] == ["3.0 min", "78", "5500 / 6000 / —", "—", "0", "clean"],
+              "auto-tune steps show settling, board, fan speeds, SSD reads, USB drops and the verdict (%s)" % row(0))
+        check(cal.results.horizontalHeaderItem(8).text() == "SSD MB/s"
+              and "read from the SSDs" in cal.results.horizontalHeaderItem(8).toolTip(),
+              "the SSD column shows the step's mean read rate")
         check("0.4 °C/min" in cal.results.horizontalHeaderItem(5).toolTip()
               and "firmware" in cal.results.horizontalHeaderItem(7).toolTip(), "new columns explain themselves")
+        check(cal.message.text().count("No SSD reads in this run") == 1,
+              "a warning from the run stays in the closing message, once (%s)" % cal.message.text())
         check(cal.review_warning.isHidden() and "Nothing has been written yet" in cal.review_note.text(),
               "a run that had to raise the fans gets no all-clean warning")
         check(cal.review.isVisible() and cal.proposed_table.rowCount() == 2
@@ -356,7 +376,7 @@ def autotune_tests(w):
               "current table comes from the running service when it reports one")
         cal.consume(dict(kind="result", name="Older tool", samples=60, mean=0.0, peak=0.0, watts=40.0,
                          usb_drops=0, stalled=False))
-        check(row(2)[5:] == ["—", "—", "—", "0", "clean"], "steps from an older auto-tune still show (%s)" % row(2))
+        check(row(2)[5:] == ["—", "—", "—", "—", "0", "clean"], "steps from an older auto-tune still show (%s)" % row(2))
         cal.step_stalls = [False, False]
         cal.show_proposal(table)
         check(not cal.review_warning.isHidden() and "no stall and no USB drop" in cal.review_warning.text()
@@ -539,11 +559,13 @@ def overview_tests(w):
                                          side_effect=lambda *a: None if state["off"] else "Set Off first"))
         stack.enter_context(patch.object(fan_calibration, "QMessageBox", box))
         begin = stack.enter_context(patch.object(cal, "begin", return_value=True))
+        cal.chipset.setChecked(False)
         card.startRequested.emit("quick")
+        check(cal.chipset.isChecked(), "setup start: chipset load is on, whatever the Calibrate tab had")
         check(w.tabs.currentWidget() is w.cal_scroll and cal.preset.currentText() == fan_calibration.QUICK_AUTOTUNE
               and requests == ["off"] and cal.mode_timer.isActive(), "setup start: asks, then requests Off")
         check(wait_for(lambda: not cal.mode_timer.isActive(), 3000) and begin.call_args.kwargs == dict(confirmed=True)
-              and cal.restore_mode == "auto" and "about 30-50 minutes" in box.question.call_args.args[2]
+              and cal.restore_mode == "auto" and "about 40-80 minutes" in box.question.call_args.args[2]
               and "switches to Off" in box.question.call_args.args[2], "setup start: begins once Off is acknowledged")
         cal.give_back_mode()
         check(requests == ["off", "auto"] and cal.restore_mode is None, "the previous mode comes back after the run")
@@ -572,7 +594,7 @@ def overview_tests(w):
         cal.preset.setCurrentText(fan_calibration.QUICK_AUTOTUNE)
         cal.start.click()
         check(requests == ["off"] and wait_for(lambda: not cal.mode_timer.isActive(), 3000)
-              and begin.call_args.kwargs == dict(confirmed=True) and "30-50" in box.question.call_args.args[2],
+              and begin.call_args.kwargs == dict(confirmed=True) and "40-80" in box.question.call_args.args[2],
               "Start session: auto-tune switches to Off itself instead of refusing")
         cal.give_back_mode()
         state["off"] = False
@@ -592,7 +614,8 @@ def overview_tests(w):
     with patch.object(core, "log_dir", return_value=Path(OUT) / "logs"):
         cal.preset.setCurrentText(fan_calibration.QUICK_AUTOTUNE)
         cal.start.click()
-    check("--preset quick" in cal.message.text() and "30-50" in cal.description.text(),
+    check("--preset quick" in cal.message.text() and "40-80" in cal.description.text()
+          and "--no-io" not in cal.message.text(),
           "Calibrate tab: quick auto-tune passes its preset")
     check(core.model_command([{"min_gpu_w": 0, "floors": [0, 0, 0]}], "quick")[-2:] == ["--model-preset", "quick"],
           "the written model records which run produced it")
@@ -1117,6 +1140,9 @@ def microphone_tests(w):
           and args[args.index("--mic") + 1] == "alsa_input.usb-Mic-00.mono", "mic: passed to calibration")
     check(core.autotune_args("x.csv", "alsa_input.usb-Mic-00.mono")[-2:] == ["--mic", "alsa_input.usb-Mic-00.mono"]
           and "--mic" not in core.autotune_args("x.csv"), "mic: passed to auto-tune only when chosen")
+    check("--no-io" not in core.autotune_args("x.csv") and core.autotune_args("x.csv", io=False)[-1] == "--no-io"
+          and core.autotune_args("x.csv", "m", usb=False, io=False)[-4:] == ["--mic", "m", "--no-usb", "--no-io"],
+          "chipset load: on unless asked otherwise")
     cal.mic.setCurrentIndex(1)
     with patch.object(core, "mic_sources", return_value=sources):
         cal.load_mics()

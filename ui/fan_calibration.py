@@ -6,21 +6,21 @@ import tempfile
 import time
 
 from PySide6.QtCore import QProcess, QSaveFile, QIODevice, QTimer, Signal, Qt
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QProgressBar,
                                QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 import rogcore as core
 from charts import STATUS
 from fan_auto import heading, label
 
-QUICK_AUTOTUNE = "Quick auto-tune (about 30-50 min, loud)"
-AUTOTUNE = "Full auto-tune (about 60-120 min, loud)"
+QUICK_AUTOTUNE = "Quick auto-tune (about 40-80 min, loud)"
+AUTOTUNE = "Full auto-tune (about 95-195 min, loud)"
 AUTOTUNES = {QUICK_AUTOTUNE: "quick", AUTOTUNE: "full"}
-MINUTES = {"quick": "30-50", "full": "60-120"}
+MINUTES = {"quick": "40-80", "full": "95-195"}      # tools/autotune.py PRESETS
 OFF_WAIT_S = 20     # how long to wait for the fan service to acknowledge Off before a setup run
 SAFETY_EXIT = 3     # autotune.py stopped at a safety limit; the reason is in its progress
 STEP_COLUMNS = ["Step", "Samples", "Mean stalls/s", "Peak stalls/s", "GPU power (W)"]
-AUTOTUNE_COLUMNS = STEP_COLUMNS + ["Settled after", "Board °C", "Fans (rpm)", "USB drops", "Verdict"]
+AUTOTUNE_COLUMNS = STEP_COLUMNS + ["Settled after", "Board °C", "Fans (rpm)", "SSD MB/s", "USB drops", "Verdict"]
 AUTOTUNE_TIPS = {
     "Samples": "Readings in the judged window, one every 2 s, after the step settled.",
     "Settled after": "Time at these floors before judging began: until the board and memory temperatures "
@@ -29,6 +29,8 @@ AUTOTUNE_TIPS = {
     "Board °C": "Board sensor at the end of the judged window.",
     "Fans (rpm)": "CPU / GPU / middle fan, mean of the judged window. The laptop's firmware can run them "
                   "faster than the floors ask.",
+    "SSD MB/s": "Data read from the SSDs while the step was judged, mean over both. With chipset load on, "
+                "this should be near the level's target.",
 }
 ALL_CLEAN_NOTE = ("Every step was clean, so auto-tune never had to raise the fans: it saw no stall and no USB "
                   "drop at any level. This table only shows that its test load ran clean at these floors, not "
@@ -54,14 +56,16 @@ def cell(value):
 
 
 def autotune_cells(event):
-    """Settled after, board °C and fan speeds of one auto-tune step (older tools send none)."""
+    """Settled after, board °C, fan speeds and SSD read rate of one auto-tune step (older tools send
+    none)."""
     settle = event.get("settle_s")
     settled = "—" if settle is None else f"{settle / 60:.1f} min" + (
         "" if event.get("settled", True) else " · not steady")
     board = event.get("board_c")
     rpm = event.get("fan_rpm")
     fans = "—" if not rpm else " / ".join("—" if v is None else f"{v:.0f}" for v in rpm)
-    return [settled, "—" if board is None else f"{board:.0f}", fans]
+    disk = event.get("disk_read_mbps")
+    return [settled, "—" if board is None else f"{board:.0f}", fans, "—" if disk is None else f"{disk:.0f}"]
 
 
 def fill_fan_table(widget, rows):
@@ -130,6 +134,12 @@ class CalibrateTab(QWidget):
                               "quiet. Auto-tune then keeps a quieter fan mix only if it measures quieter.")
         self.mic_note.setEnabled(False)
         form.addRow(self.mic_note)
+        self.chipset = QCheckBox("Chipset load (SSD reads)")
+        self.chipset.setChecked(True)
+        self.chipset.setToolTip("Auto-tune also reads from the SSDs (about 400 MB/s, reads only), because they "
+                                "share the chipset with the USB audio interface. Untick to compare a run "
+                                "without it.")
+        form.addRow(self.chipset)
         self.load_mics()
         self.preset.currentTextChanged.connect(self.preset_changed)
         self.form = form
@@ -196,6 +206,7 @@ class CalibrateTab(QWidget):
         auto = preset in AUTOTUNES
         self.form.setRowVisible(self.custom, preset == "Custom")
         self.form.setRowVisible(self.seconds, not auto)
+        self.form.setRowVisible(self.chipset, auto)
         if not auto:
             self.seconds.setValue({"Light": 180, "Heavy": 240, "Observe": 120, "Custom": 180}[preset])
         self.description.setText({
@@ -203,17 +214,22 @@ class CalibrateTab(QWidget):
             "Light": "Seven measured steps for light gaming, including middle-fan and assisted cooling.",
             "Heavy": "Four heavy-load steps, starting with all fans at full speed.",
             "Custom": "Separate steps with a semicolon. Omitted fans follow their saved curves.",
-            QUICK_AUTOTUNE: "Unattended, like the first hand calibration: heats the GPU (40, 80 and 150 W) "
-                            "and CPU. At each level the fans start as quiet as they go until the board has warmed "
-                            "up, then rise in coarse steps until audio is clean. About 30-50 minutes with loud "
-                            "fans; the laptop speakers stay blocked. Needs Performance, the fan service set to "
-                            "Off and the power adapter. Nothing is written until you review the proposed table.",
-            AUTOTUNE: "Unattended: heats the GPU (40, 80, 120 and 160 W) and CPU. At each level the fans "
-                      "start as quiet as they go until the board has warmed up, then rise step by step until "
-                      "audio is clean, then it tries moving air away from the middle fan. About 60-120 "
-                      "minutes with loud fans; the laptop speakers stay blocked. Needs Performance, the fan "
-                      "service set to Off and the power adapter. Nothing is written until you review the "
-                      "proposed table.",
+            QUICK_AUTOTUNE: "Unattended, like the first hand calibration: one light level like desktop work "
+                            "(GPU idle, CPU in bursts, held at least 10 minutes), then heats the GPU (40, 80 "
+                            "and 150 W) and CPU. It also reads from the SSDs, which share the chipset with "
+                            "USB audio. At each level the fans start as quiet as they go until the board has "
+                            "warmed up, then rise in coarse steps until audio is clean. About 40-80 minutes "
+                            "with loud fans; the laptop speakers stay blocked. Needs Performance, the fan "
+                            "service set to Off and the power adapter. Nothing is written until you review "
+                            "the proposed table.",
+            AUTOTUNE: "Unattended: two light levels like desktop work (GPU idle and 25 W, CPU in bursts, "
+                      "held at least 15 minutes each), then heats the GPU (40, 80, 120 and 160 W) and CPU. "
+                      "It also reads from the SSDs, which share the chipset with USB audio. At each level "
+                      "the fans start as quiet as they go until the board has warmed up, then rise step by "
+                      "step until audio is clean, then it tries moving air away from the middle fan. About "
+                      "95-195 minutes with loud fans; the laptop speakers stay blocked. Needs Performance, "
+                      "the fan service set to Off and the power adapter. Nothing is written until you "
+                      "review the proposed table.",
         }[preset])
         if auto:
             self.description.setText(self.description.text() + (
@@ -279,11 +295,13 @@ class CalibrateTab(QWidget):
         if answer == QMessageBox.Yes:
             self.switch_off_then_begin(s)
 
-    def start_autotune(self, kind):
-        """The Overview's setup buttons and Start session: choose the run, switch the fan service to
-        Off if it is not, then start once the service has handed the fans over."""
+    def start_autotune(self, kind, setup=False):
+        """The Overview's setup buttons (`setup`) and Start session: choose the run, switch the fan
+        service to Off if it is not, then start once the service has handed the fans over."""
         if self.process or self.mode_timer.isActive():
             return
+        if setup:
+            self.chipset.setChecked(True)       # a setup run is the standard run: chipset load on
         self.preset.setCurrentText(QUICK_AUTOTUNE if kind == "quick" else AUTOTUNE)
         s = self.service_sample_to_switch()
         if s is None:
@@ -341,7 +359,8 @@ class CalibrateTab(QWidget):
             if auto:
                 output = core.log_dir() / time.strftime("autotune-%Y%m%d-%H%M%S.csv")
                 usb = core.usb_audio_card()
-                args = core.autotune_args(output, self.mic.currentData(), preset=kind, usb=usb)
+                args = core.autotune_args(output, self.mic.currentData(), preset=kind, usb=usb,
+                                          io=self.chipset.isChecked())
             else:
                 args = core.calibration_args(preset, self.seconds.value(), self.custom.text(), "samples.csv",
                                              self.mic.currentData())
@@ -408,7 +427,7 @@ class CalibrateTab(QWidget):
         return True
 
     def set_running(self, running):
-        for w in (self.preset, self.seconds, self.custom, self.start, self.mic, self.mic_refresh):
+        for w in (self.preset, self.seconds, self.custom, self.start, self.mic, self.mic_refresh, self.chipset):
             w.setEnabled(not running)
         self.cancel.setEnabled(running)
         self.export.setEnabled(not running and bool(self.output_path and self.output_path.is_file()))
@@ -461,6 +480,11 @@ class CalibrateTab(QWidget):
                 db = event.get("noise_db")
                 self.results.setItem(row, self.results.columnCount() - 1,
                                      QTableWidgetItem("—" if db is None else f"{db:.1f}"))
+        elif kind == "warning":
+            # Kept in the closing message too: the next sample replaces this line.
+            if event["message"] not in self.outcome:        # once, however many levels repeat it
+                self.outcome = (self.outcome + " " + event["message"]).strip()
+            self.message.setText(event["message"])
         elif kind == "proposal":
             self.show_proposal(event["table"], event.get("path"))
         elif kind in ("done", "restore", "safety"):

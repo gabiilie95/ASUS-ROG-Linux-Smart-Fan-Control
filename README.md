@@ -318,6 +318,17 @@ problem and never triggers the fallback. The first auto-tune run will show which
 chipset area and its stalls best, and how much warning it gives. Only then would one drive faster,
 temperature-aware fan changes.
 
+**Disk and network traffic** (2026-11-30). On the G814JZ both SSDs, Wi-Fi and Ethernet sit behind
+the chipset, beside the USB controller, so their traffic may be part of what triggers drops. The
+service measures it every sample:
+- **Disks:** read and write MB/s for each NVMe disk, from `/proc/diskstats`.
+- **Network:** received and sent MB/s for each interface except `lo`, from `/proc/net/dev`.
+- **Where:** `status.json` as `io` (per device, plus the totals `disk_read_mbps`,
+  `disk_write_mbps`, `net_rx_mbps`, `net_tx_mbps`), the same four totals as columns in the
+  per-minute CSVs, and two fields in each drop line (below).
+- Logged and reported only. A device that just appeared, or whose counter restarted, has no rate
+  for that sample.
+
 **Response timing** (2026-11-17). Going up stays fast, but is no longer a jump. Coming down is
 quicker, and slow only while the board is still heat-soaked.
 - **Up:** a floor rises by at most 30 points per 2 s sample (`max_up_step`), so a game starting
@@ -395,13 +406,15 @@ Each boost writes one line to the journal with the conditions at that moment
 (`journalctl -u rog-fand | grep "drop conditions"`):
 
 ```
-drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=-
+drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3
 ```
 
 - `in_cell_s`: time in this cell. `drops`: skipped packets in the sample. `rpm`, `floors` and
   `target` are cpu/gpu/mid; `floors` are those in force when the drops happened, `target` the cell's
   new floors.
 - `level` is before and after, `bad` the highest level that dropped. `-` is a missing reading.
+- `disk_mbps`: read/write MB/s per SSD in the 2 s before the drop. `net_mbps`: received/sent MB/s
+  over all network interfaces. High values here point at chipset traffic rather than heat.
 - Level changes appear as events, for example `learned 0|0: level 120 -> 105 (clean 60 min)`.
 
 Tip: set `log_csv` to true to keep per-minute samples. `--replay` accepts one such file or the
@@ -611,16 +624,58 @@ This prints per-step JSON. On its own, analysis does not generate or apply an Au
 mixes by noise, or change the service's policy. Auto-tune (below) proposes a table from generated
 load, and you review it before anything is written.
 
-**Auto-tune** (Overview setup, Calibrate tab, or `tools/autotune.py`; full run about 60-120 minutes,
-loud). It generates heat itself and replaces manual calibration runs. Levels run coolest first, at
-GPU 40, 80, 120 and 160 W plus 2, 2, 3 and 4 CPU threads. Each level searches from quiet to loud:
+**Auto-tune** (Overview setup, Calibrate tab, or `tools/autotune.py`; full run about 95-195 minutes,
+loud). It generates heat and chipset traffic itself and replaces manual calibration runs.
+
+Why chipset traffic (2026-11-30). Earlier runs never reproduced the drops seen in daily use:
+- **Topology.** On the G814JZ both SSDs, the USB controller, Wi-Fi, Ethernet and Thunderbolt sit
+  behind the chipset. The Volt 2 shares it with all of them.
+- **What was missing.** GPU and CPU load move almost nothing across the chipset. Games stream from
+  the SSD and coding reads and writes files, often at low GPU power with slow fans.
+- **What the run does now.** It reads from both SSDs at every level, and starts with light levels
+  that look like desktop work and are held longer.
+
+Levels run coolest first:
+
+| Level (full run) | GPU | CPU | SSD reads |
+|---|---|---|---|
+| 1 (light) | idle, no GPU load | 1 thread in bursts | 400 MB/s |
+| 2 (light) | 25 W | 1 thread in bursts | 400 MB/s |
+| 3-6 | 40, 80, 120, 160 W | 2, 2, 3, 4 threads, steady | 400 MB/s |
+
+- **Light levels** (GPU 25 W or less). The CPU thread works 1 s and sleeps 1 s. The heat soak is
+  held at least 15 minutes (quick 10), even if the board settles sooner, and at most 20 (quick 15),
+  because light-load drops seem to build up over time with slow fans.
+- **SSD reads** (`tools/ioload.py`). One 1 GiB file per NVMe disk, written once with random data,
+  then read round and round with O_DIRECT in 4 MiB blocks, so every block crosses the chipset. The
+  400 MB/s are split over the disks.
+  - One 1 GiB write per SSD per run: auto-tune starts ioload once and only tells it each level's
+    rate (0 at a level without reads). After that write it only reads, so no SSD wear.
+  - The file goes to `~/.cache/rog-fand/` when the cache is on that disk, else to a hidden
+    `.rog-fand-ioload` directory on a filesystem of that disk you can write to with 4 GiB free.
+  - It is deleted as soon as it is open, so nothing is left even after a crash.
+  - Reading pauses while an SSD is at 75 C or hotter and resumes at 70 C.
+  - A disk without a usable filesystem is skipped. With none at all the run shows a warning and
+    continues without SSD reads.
+  - Standalone, `--control` reads new rates from standard input (one MB/s number per line) and
+    stops when the input closes.
+- **Compare with and without.** Untick **Chipset load (SSD reads)** in the Calibrate tab, or pass
+  `--no-io`, and run the quick auto-tune both ways. Drops that only show with chipset load on point
+  at chipset traffic, not heat alone. The Overview's setup buttons always run with it on.
+- **Your own levels.** `--levels` takes `GPU watts:CPU threads[:SSD MB/s]`, for example
+  `0:1:800,80:2`. GPU 0 means no GPU load (the idle GPU draws about 18 W anyway). `--io-mbps N`
+  sets the rate for levels that name none (0-3000).
+
+Each level searches from quiet to loud:
 - **Heat soak.** The level starts at the quietest floors (0/0/0: the saved curve alone) and holds
   them until the board and memory temperatures change by at most 0.4 C/min over two minutes (full:
-  at most 12 minutes, quick 8). Chipset stalls build up over minutes at light load, where the saved
+  at most 12 minutes, quick 8; light levels longer, see above). Chipset stalls build up over minutes at light load, where the saved
   curve keeps the fans slow, so a short check after loud fans would miss them.
 - **Judging.** Each step is judged on the next 120 s (quick 90 s): it stalls with more than 1
   stall/s on the internal counter, or any USB drop in the service's status. A step that keeps
-  stalling while the board is not cooling is decided before its settling ends.
+  stalling while the board is not cooling is decided before its settling ends. So is a step with a
+  USB drop after its minimum settling (180 s, quick 120 s), including during a long heat soak;
+  earlier drops are start-up artefacts and do not count.
 - **Climbing.** A stall raises the floors one ladder step. Each new step settles at least 180 s
   (quick 120 s), longer while temperatures still move (up to 360 s, quick 240 s), and stalls left
   over from the quieter step are not held against it while the board cools. The first clean step
@@ -637,21 +692,29 @@ proposed table next to the current one. **Write model…** installs it through p
 (`rog_fand.py --write-model`, strictly validated) as `/etc/rog-fand/model.json` and restarts the
 service. Delete that file as root to go back to the default table.
 
-**Quick auto-tune** (`--preset quick`; about 30-50 minutes, loud). The hand calibration of
+**Quick auto-tune** (`--preset quick`; about 40-80 minutes, loud). The hand calibration of
 2026-11-16 (a light and a heavy gaming load, a few fan mixes each), unattended, plus a low level so
-idle stays quiet:
+idle stays quiet and one light level for desktop work:
 
 | | Quick | Full |
 |---|---|---|
-| Heat levels (GPU W : CPU threads) | 40:2, 80:2, 150:4 | 40:2, 80:2, 120:3, 160:4 |
+| Heat levels (GPU W : CPU threads) | 0:1, 40:2, 80:2, 150:4 | 0:1, 25:1, 40:2, 80:2, 120:3, 160:4 |
+| SSD reads at every level | 400 MB/s | 400 MB/s |
 | Fan ladder (cpu/gpu/middle %), quiet to loud | 0/0/0, 0/0/50, 25/30/60, 50/50/70, 70/70/75, 80, 100 | 11 steps, 0/0/0 to 100 |
 | Heat soak at a level's quietest floors | up to 8 min | up to 12 min |
+| Heat soak at a light level (GPU 25 W or less) | 10-15 min | 15-20 min |
 | Settling per step | 120-240 s | 180-360 s |
 | Judged on | 90 s | 120 s |
 | Quieter-mix shifts | 10 points | 10, then 20 points |
-| Stops after | 75 min | 180 min |
+| Usual run time | about 40-80 min | about 95-195 min |
+| Stops after | 100 min | 240 min |
 
-Explicit options (`--levels`, `--settle`, `--settle-max`, `--soak`, `--judge`, ...) override the preset. Quick steps are full-ladder steps,
+Run times are rough: the earlier estimates (30-50 and 60-120 minutes) plus the light levels. One
+light level takes its soak and judging (quick about 12 minutes, full 17) when it is clean at once,
+and up to two louder fan steps more (quick about 28 minutes, full 38). That adds 12-28 minutes to
+the quick run and 34-76 to the full run, so the stop limits rose from 75 and 180 minutes.
+
+Explicit options (`--levels`, `--settle`, `--settle-max`, `--soak`, `--light-soak-min`, `--light-soak`, `--judge`, `--io-mbps`, ...) override the preset. Quick steps are full-ladder steps,
 so the two runs compare. The table is coarser: each row covers a wider GPU-power range, so the
 middle of the range may run louder than after a full run. The proposal and the written
 `model.json` record which run produced them (`--model-preset`).
@@ -665,6 +728,9 @@ counter judges each step.
 - **Samples:** the readings in the judged window, one every 2 s (60 = 2 minutes).
 - **Board °C and Fans (rpm):** the board sensor at the end, and each fan's mean speed while judged.
   The model log records the speeds as `fan_rpm`.
+- **SSD MB/s:** what the SSDs really delivered while the step was judged (`disk_read_mbps`),
+  measured from `/proc/diskstats`, not ioload's own count. It should be near the level's target.
+  The CSV also has `io_target_mbps`, `disk_write_mbps` and `net_mbps` for every sample.
 - **One row per level:** expected when a level is clean at its quietest floors, because there is
   nothing to climb.
 - **All steps clean:** the review shows a warning, because the table then only shows that the test
@@ -717,10 +783,15 @@ built without EGL/GBM and skips that stressor. gpuload runs a PTX kernel through
 driver's own `libcuda.so.1` (no toolkit needed). It only sees the NVIDIA GPU, and a duty cycle
 holds a target power. Checked on 2026-11-17: `nvidia-smi` read 40.4, 79.7, 120.3 and 160.0 W
 for 40/80/120/160 W targets. CPU: `loadgen` at 4 threads about 57 W, 8 threads about 105-110 W.
+`loadgen cpu <threads> <seconds> [duty] [period_ms]` runs in bursts when a duty is given (light
+levels use 0.5 and 2000 ms). Not yet measured on the laptop: the power the two light levels reach,
+and the read rate ioload really achieves on the two SSDs.
 
     python3 tools/autotune.py --plan            # print levels, ladder and limits; changes nothing
     python3 tools/autotune.py --check-load 30   # hold each level 30 s, fans untouched
-    python3 -B tools/test_autotune.py
+    python3 tools/autotune.py --preset quick --no-io    # a quick run without SSD reads, to compare
+    python3 tools/ioload.py --mbps 400 --seconds 60     # the SSD reads alone
+    python3 -B -m unittest discover -s tools
 
 **Tray icon** (`ui/fan_tray.py`). The panel puts the ROG logo that asusctl installs in the
 system tray. The logo is loaded by icon name and not copied here. Its colour shows the service

@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Fan auto-tune: find the quietest fan floors that keep audio clean at several heat levels and
-propose a GPU-power table for rog-fand. Unattended and loud: about 60-120 minutes for the full run,
-about 30-50 minutes for the quick one.
+propose a GPU-power table for rog-fand. Unattended and loud: about 95-195 minutes for the full run,
+about 40-80 minutes for the quick one.
 
     python3 tools/autotune.py                    # full run, log in data/logs/autotune-<time>.csv
-    python3 tools/autotune.py --preset quick     # quick run: three levels, a coarser ladder
+    python3 tools/autotune.py --preset quick     # quick run: four levels, a coarser ladder
+    python3 tools/autotune.py --no-io            # without SSD reads, to compare
     python3 tools/autotune.py --plan             # print the plan and change nothing
     python3 tools/autotune.py --check-load 30    # hold each heat level 30 s; fans untouched
 
 Heat: GPU load from tools/gpuload.py (held at a target power on the NVIDIA GPU), CPU load from
-tools/loadgen.c (compiled into a temporary directory at start). Levels run coolest first, and each
+tools/loadgen.c (compiled into a temporary directory at start). Chipset traffic: SSD reads from
+tools/ioload.py (default 400 MB/s over the NVMe disks; --io-mbps, --no-io). On the G814JZ both SSDs,
+the USB controller, Wi-Fi, Ethernet and Thunderbolt sit behind the chipset, and GPU/CPU load alone
+moves almost nothing across it, unlike games and file work.
+A level is GPU watts:CPU threads[:SSD MB/s]. GPU 0 runs no GPU load (the idle GPU draws about 18 W
+anyway). Light levels (GPU 25 W or less) run the CPU threads in bursts (1 s on, 1 s off) and hold
+their heat soak longer (full: 15-20 min, quick: 10-15 min), because light-load drops build up over
+time with slow fans. Levels run coolest first, and each
 one starts from the quietest fans and only ever raises them:
 - The first step of a level is a heat soak: the quietest floors are held until the board and memory
   temperatures stop changing (or a time limit), so the chipset area reaches the heat it would reach
@@ -17,7 +25,8 @@ one starts from the quietest fans and only ever raises them:
   the fans slow; a short check after loud fans would miss them.
 - Each step is then judged on its last window (full: 120 s, quick: 90 s). It stalls with more than
   1 stall/s on the internal counter, or any USB drop in the service's status. A step that keeps
-  stalling while the board is not cooling is decided before its settling ends.
+  stalling while the board is not cooling is decided before its settling ends. So is a step with a
+  USB drop after its minimum settling, also during a long heat soak.
 - A stall raises the floors one ladder step, which settles again (at least 180 s, quick 120 s,
   longer while temperatures still move) before it is judged. The first clean step is the level's
   result. Measuring too early can only make a result louder, never let it crackle.
@@ -63,9 +72,16 @@ core = cal.core
 FANS = cal.FANS
 PROFILE = "/sys/firmware/acpi/platform_profile"
 
-# Heat levels as GPU watts:CPU threads, run coolest first. On the G814JZ (2026-11-17) one loadgen
-# thread is about 15 W of CPU package power; 4 threads about 57 W at 77 C on their own.
-LEVELS = "160:4,120:3,80:2,40:2"
+# Heat levels as GPU watts:CPU threads[:SSD MB/s], run coolest first. On the G814JZ (2026-11-17) one
+# loadgen thread is about 15 W of CPU package power; 4 threads about 57 W at 77 C on their own.
+# GPU 0 is no GPU load at all: the idle GPU draws about 18 W, so a lower target means nothing.
+LEVELS = "0:1,25:1,40:2,80:2,120:3,160:4"
+# Light levels (desktop work): CPU in bursts and a longer heat soak, see PRESETS.
+LIGHT_GPU_W = 25
+BURST = ("0.5", "2000")     # loadgen duty and period (ms) at light levels
+IO_MBPS = 400               # SSD reads per level unless the level or --io-mbps says otherwise
+IO_MAX_SSD_C = 75           # ioload pauses its reads while an SSD is this hot
+IO_NO_TARGET = 4            # ioload's exit code when it finds no SSD filesystem to read from
 # Fan floors (cpu, gpu, middle %), written loud to quiet; a level climbs it from the quiet end.
 # Weighted by the noise cost (middle fan twice), each rung is quieter than the one before. Earlier
 # calibration: 80/80/80 clean at 150 W GPU, 70/70/70 marginal; middle 70 clean at 63-84 W.
@@ -78,17 +94,23 @@ LIMITS = {"cpu_c": 95, "gpu_c": 85, "board_c": 90}
 # to the CPU and GPU fans, in order, keeping only mixes that score quieter; stop at the first stall.
 REBALANCE = (10, 20)
 # The quick run repeats the hand calibration of 2026-11-16 (a light and a heavy gaming load, a few
-# fan mixes each) unattended, plus a low level so idle stays quiet: three levels, every other ladder
-# rung plus the quiet end, shorter settling and one quieter-mix shift.
+# fan mixes each) unattended, plus a low level so idle stays quiet and one desktop-work level: four
+# levels, every other ladder rung plus the quiet end, shorter settling and one quieter-mix shift.
 QUICK_LADDER = ((100, 100, 100), (80, 80, 80), (70, 70, 75), (50, 50, 70), (25, 30, 60), (0, 0, 50),
                 (0, 0, 0))
 # Steps: settle at least `settle` s, longer while the board temperatures still move (up to
-# `settle_max` s; a level's first step soaks up to `soak` s), then judge the next `judge` s.
+# `settle_max` s; a level's first step soaks up to `soak` s), then judge the next `judge` s. A light
+# level's first step soaks at least `light_soak_min` s, settled or not, and up to `light_soak` s.
+# `minutes` is the usual run time: the estimate before the light levels (quick 30-50, full 60-120)
+# plus, per light level, its soak and judging (shortest) to its longest soak and two more fan steps
+# at `settle_max` (quick 12-28 min, full 17-38 min each). `max_minutes` stops a longer run.
 PRESETS = {
     "full": dict(levels=LEVELS, ladder=LADDER, settle=180, settle_max=360, soak=720, judge=120,
-                 warmup=0, max_minutes=180, rebalance=REBALANCE, minutes="60-120"),
-    "quick": dict(levels="150:4,80:2,40:2", ladder=QUICK_LADDER, settle=120, settle_max=240, soak=480,
-                  judge=90, warmup=0, max_minutes=75, rebalance=(10,), minutes="30-50"),
+                 light_soak_min=900, light_soak=1200, io_mbps=IO_MBPS,
+                 warmup=0, max_minutes=240, rebalance=REBALANCE, minutes="95-195"),
+    "quick": dict(levels="0:1,40:2,80:2,150:4", ladder=QUICK_LADDER, settle=120, settle_max=240, soak=480,
+                  judge=90, light_soak_min=600, light_soak=900, io_mbps=IO_MBPS,
+                  warmup=0, max_minutes=100, rebalance=(10,), minutes="40-80"),
 }
 # Settled: every board-area temperature (SEN3, the memory modules) changes by at most this much over
 # the last SETTLE_WINDOW seconds (Theil-Sen slope, robust to SEN3's whole-degree steps). A sensor
@@ -104,7 +126,9 @@ MISSING_LIMIT = 3       # consecutive samples without a temperature before stopp
 STATUS_POLL = 0.5       # seconds between reads of the service status while waiting
 COLUMNS = ("t", "level", "target_gpu_w", "cpu_threads", "step", "cpu_floor", "gpu_floor", "mid_floor",
            "phase", "elapsed_s", "stalls_per_s", "usb_drops", "cpu_w", "gpu_w", "cpu_c", "gpu_c",
-           "board_c", "cpu_rpm", "gpu_rpm", "mid_rpm", "noise_db", *core.BOARD_TEMPS)
+           "board_c", "cpu_rpm", "gpu_rpm", "mid_rpm", "noise_db", *core.BOARD_TEMPS,
+           "io_target_mbps", "disk_read_mbps", "disk_write_mbps", "net_mbps")
+IO_COLUMNS = ("disk_read_mbps", "disk_write_mbps", "net_mbps")      # measured, all NVMe disks / interfaces
 
 
 class Cancelled(Exception):
@@ -117,20 +141,33 @@ class SafetyStop(Exception):
 
 @dataclass(frozen=True)
 class Level:
-    gpu_w: float
+    gpu_w: float            # 0: no GPU load
     cpu_threads: int
+    io_mbps: float = 0      # SSD reads, MB/s over all NVMe disks
+
+    @property
+    def light(self):
+        return self.gpu_w <= LIGHT_GPU_W
+
+    def describe(self):
+        return ("GPU %.0f W" % self.gpu_w if self.gpu_w else "GPU idle") + (
+            ", SSD %g MB/s" % self.io_mbps if self.io_mbps else "")
 
 
-def parse_levels(text):
+def parse_levels(text, io_mbps=0):
+    """Levels from "GPU watts:CPU threads[:SSD MB/s]"; `io_mbps` is the rate where none is given."""
     levels = []
     for part in text.split(","):
         try:
-            watts, threads = part.split(":")
-            level = Level(float(watts), int(threads))
+            watts, threads, *io = part.split(":")
+            if len(io) > 1:
+                raise ValueError
+            level = Level(float(watts), int(threads), float(io[0]) if io else io_mbps)
         except ValueError:
-            raise ValueError("Levels look like 160:4,120:3 (GPU watts:CPU threads)") from None
-        if not 10 <= level.gpu_w <= 175 or not 0 <= level.cpu_threads <= 32:
-            raise ValueError("GPU watts must be 10-175 and CPU threads 0-32")
+            raise ValueError("Levels look like 160:4,120:3 or 0:1:400 (GPU watts:CPU threads[:SSD MB/s])") from None
+        if (not (level.gpu_w == 0 or 10 <= level.gpu_w <= 175) or not 0 <= level.cpu_threads <= 32
+                or not 0 <= level.io_mbps <= 3000):
+            raise ValueError("GPU watts must be 0 (no GPU load) or 10-175, CPU threads 0-32 and SSD MB/s 0-3000")
         levels.append(level)
     if not 1 <= len(levels) <= 8 or len({lv.gpu_w for lv in levels}) != len(levels):
         raise ValueError("Use one to eight levels with different GPU watts")
@@ -276,9 +313,14 @@ class Tuner:
     def __init__(self, machine, levels, ladder, report, writer, *, settle_s=180, settle_max_s=360,
                  soak_s=720, judge_s=120, warmup_s=0, period=PERIOD, threshold=STALL_LIMIT, limits=LIMITS,
                  max_s=None, clock=lambda: time.strftime("%H:%M:%S"), rebalance=REBALANCE,
-                 weights=NOISE_WEIGHTS):
+                 weights=NOISE_WEIGHTS, light_soak_min_s=None, light_soak_s=None):
         if not period <= judge_s or not 0 < settle_s <= settle_max_s <= soak_s:
             raise ValueError("Need a judged window of at least one sample and settle <= settle max <= soak")
+        # A light level's heat soak; unset, it is like any other level's.
+        self.light_soak_min_s = settle_s if light_soak_min_s is None else light_soak_min_s
+        self.light_soak_s = soak_s if light_soak_s is None else light_soak_s
+        if not 0 < self.light_soak_min_s <= self.light_soak_s:
+            raise ValueError("Need light soak minimum <= light soak")
         self.machine, self.levels, self.ladder = machine, levels, check_ladder(ladder)
         self.report, self.writer, self.clock = report, writer, clock
         self.settle_s, self.settle_max_s, self.soak_s = settle_s, settle_max_s, soak_s
@@ -319,7 +361,8 @@ class Tuner:
                    **{k: None if s.get(k) is None else round(s[k], 1)
                       for k in ("cpu_w", "gpu_w", "cpu_c", "gpu_c", "board_c")},
                    **{f + "_rpm": s.get(f + "_rpm") for f in FANS}, noise_db=s.get("noise_db"),
-                   **{k: s.get(k) for k in core.BOARD_TEMPS})
+                   **{k: s.get(k) for k in core.BOARD_TEMPS}, io_target_mbps=level.io_mbps,
+                   **{k: s.get(k) for k in IO_COLUMNS})
         self.writer.writerow([row[c] for c in COLUMNS])
         # A rough share of the level: about three steps per level, each settle plus judge long.
         typical = self.settle_s + self.judge_s
@@ -332,7 +375,7 @@ class Tuner:
             progress=round((self.level_index - 1 + within) / len(self.levels), 3))
 
     def level_label(self, level):
-        return "Level %d of %d (GPU %.0f W)" % (self.level_index, len(self.levels), level.gpu_w)
+        return "Level %d of %d (%s)" % (self.level_index, len(self.levels), level.describe())
 
     def hold(self, level, floors, seconds, phase):
         self.machine.set_floors(floors)
@@ -348,8 +391,10 @@ class Tuner:
         """Judge one fan mix: a ladder rung, or `floors` (a quieter mix tried after that rung).
 
         The mix first settles: at least settle_s, then until the board temperatures stop changing,
-        up to settle_max_s (soak_s for a level's first step). The judged window follows. A mix that
-        keeps stalling while the board is not cooling is decided during settling."""
+        up to settle_max_s (soak_s for a level's first step). A light level's first step is held at
+        least light_soak_min_s, settled or not, and up to light_soak_s: its drops build up over time.
+        The judged window follows. A mix that keeps stalling, or drops USB packets after its
+        minimum settling, while the board is not cooling is decided during settling."""
         mix = floors is not None
         floors = tuple(floors) if mix else self.ladder[rung]
         self.step_no += 1
@@ -360,7 +405,8 @@ class Tuner:
                     level=self.level_index, index=self.step_no, rung=rung, floors=list(floors), soak=soak)
         self.machine.set_floors(floors)
         start = self.machine.now()
-        longest = self.soak_s if soak else self.settle_max_s
+        longest = self.settle_max_s if not soak else self.light_soak_s if level.light else self.soak_s
+        least = max(self.settle_s, self.light_soak_min_s) if soak and level.light else self.settle_s
         expected = self.judge_s / self.period
         history, window = [], []
         settle_end = None
@@ -375,11 +421,15 @@ class Tuner:
                     continue
                 recent = [x for t, x in history if t > elapsed - self.judge_s]
                 rate = mean(x["stalls_per_s"] for x in recent)
-                if rate is not None and rate > self.threshold and not cooling(history):
+                # A USB drop once the minimum settling is over counts like the stall rate: daily-use
+                # drops build up during a long quiet soak, not only in the last two minutes of it.
+                dropped = any(x["usb_drops"] for t, x in history
+                              if t > elapsed - self.judge_s and t >= self.settle_s)
+                if (dropped or (rate is not None and rate > self.threshold)) and not cooling(history):
                     window, early = recent, True      # stalling and not getting better
                     watts.extend(x.get("gpu_w") for x in recent)
                     break
-                if settled(history):
+                if elapsed >= least and settled(history):
                     settle_end, is_settled = elapsed, True
                 elif elapsed >= longest:
                     settle_end = elapsed
@@ -404,6 +454,9 @@ class Tuner:
                        # What the fans really did: the firmware can run them faster than the floors ask.
                        fan_rpm=[rpm if rpm is None else round(rpm)
                                 for rpm in (mean(r.get(f + "_rpm") for r in window) for f in FANS)])
+        # Chipset traffic while judged: what the SSDs really delivered, not the target.
+        disk = mean(r.get("disk_read_mbps") for r in window)
+        verdict["disk_read_mbps"] = disk if disk is None else round(disk, 1)
         self.steps.append(verdict)
         self.report("result", "%s · %s · mean %s · peak %s stalls/s · %s USB drops · settled %s%s%s" % (
             verdict["name"], "stalls" if verdict["stalled"] else "clean",
@@ -415,9 +468,11 @@ class Tuner:
 
     def level(self, level):
         self.level_steps = 0
-        self.report("level", "%s, CPU %d threads" % (self.level_label(level), level.cpu_threads),
-                    index=self.level_index, total=len(self.levels), gpu_w=level.gpu_w,
-                    cpu_threads=level.cpu_threads)
+        self.report("level", "%s, CPU %d thread%s%s" % (
+            self.level_label(level), level.cpu_threads, "" if level.cpu_threads == 1 else "s",
+            " in bursts" if level.light and level.cpu_threads else ""),
+            index=self.level_index, total=len(self.levels), gpu_w=level.gpu_w,
+            cpu_threads=level.cpu_threads, io_mbps=level.io_mbps, light=level.light)
         self.machine.start_load(level)
         quietest = len(self.ladder) - 1
         if self.level_index == 1 and self.warmup_s:
@@ -456,6 +511,7 @@ class Tuner:
         self.machine.stop_load()
         measured = mean(watts)
         result = dict(level=self.level_index, target_gpu_w=level.gpu_w, cpu_threads=level.cpu_threads,
+                      io_mbps=level.io_mbps,
                       gpu_w=round(measured if measured is not None else level.gpu_w, 1),
                       floors=list(chosen), ladder_floors=list(floors), rebalanced=chosen != floors,
                       tried=[dict(shift=s, floors=list(f), stalled=st, noise_db=db, kept=kept)
@@ -516,17 +572,25 @@ def usb_sink(name):
 
 class Hardware:
     """The real machine: fan curves through asusctl, sensors, the stall counter, the USB link and
-    the two load generators. Single-threaded on purpose (children are started with preexec_fn)."""
+    the load generators. Single-threaded on purpose (children are started with preexec_fn)."""
 
     def __init__(self, stop, saved=None, fans=None, *, counter=True, usb_name="Volt 2", limits=LIMITS,
-                 bound_s=4 * 3600, mic=None):
+                 bound_s=4 * 3600, mic=None, report=lambda kind, message, **values: None):
         self.stop, self.saved, self.fans = stop, saved, fans
+        self.report = report
+        try:
+            # Disk and network rates, measured the way the fan service logs them with a drop.
+            self.io = core.sensor_module().IoRates()
+        except (OSError, ImportError, SyntaxError, AttributeError):     # an older installed service
+            self.io = None
         self.mic, self.meter = mic, None
         self.counter, self.usb_name, self.limits, self.bound_s = counter, usb_name, limits, bound_s
         self.changed = False
         self.curves = None
         self.player = self.silence = None
         self.loads = []
+        self.ssd = None             # one ioload for the whole run; only its rate changes per level
+        self.ssd_off = False        # it found nowhere to read from: do not start it again
         self.irq = None
         self.status_t = None
         self.drops = 0
@@ -580,7 +644,10 @@ class Hardware:
 
     def close(self):
         try:
-            self.stop_load()
+            try:
+                self.stop_load()
+            finally:
+                self.end_ssd()
         finally:
             try:
                 if self.meter is not None:
@@ -595,16 +662,45 @@ class Hardware:
     def start_load(self, level):
         self.stop_load()
         bound = str(int(self.bound_s))
-        gpu = [sys.executable, "-I", str(HERE / "gpuload.py"), "--watts", "%g" % level.gpu_w,
-               "--seconds", bound, "--max-temp", str(self.limits["gpu_c"]), "--json"]
-        self.loads.append(("GPU", self.spawn(gpu, "gpu")))
+        if level.gpu_w:
+            gpu = [sys.executable, "-I", str(HERE / "gpuload.py"), "--watts", "%g" % level.gpu_w,
+                   "--seconds", bound, "--max-temp", str(self.limits["gpu_c"]), "--json"]
+            self.loads.append(("GPU", self.spawn(gpu, "gpu")))
         if level.cpu_threads:
-            self.loads.append(("CPU", self.spawn([str(self.loadgen), "cpu", str(level.cpu_threads), bound], "cpu")))
+            # Light levels work in bursts, like desktop use; heavier ones stay steady.
+            cpu = [str(self.loadgen), "cpu", str(level.cpu_threads), bound, *(BURST if level.light else ())]
+            self.loads.append(("CPU", self.spawn(cpu, "cpu")))
+        self.set_io(level.io_mbps)
 
-    def spawn(self, argv, name):
+    def set_io(self, mbps):
+        """SSD reads at `mbps` (0: idle). ioload starts with the first level that wants reads and
+        then stays for the run, so each SSD's file is written once; later levels send it a rate."""
+        if mbps and self.ssd is None and not self.ssd_off:
+            argv = [sys.executable, "-I", str(HERE / "ioload.py"), "--control", "--mbps", "0", "--seconds",
+                    str(int(self.bound_s)), "--max-ssd-c", str(IO_MAX_SSD_C), "--json"]
+            self.ssd = self.spawn(argv, "ssd", stdin=subprocess.PIPE)
+        if self.ssd is not None:
+            try:
+                self.ssd.stdin.write(b"%g\n" % mbps)
+                self.ssd.stdin.flush()
+            except OSError:
+                pass        # it has stopped; check_loads reports why
+
+    def end_ssd(self):
+        proc, self.ssd = self.ssd, None
+        if proc is not None:
+            try:
+                end(proc)
+            finally:
+                for stream in (proc.stdin, proc.err):
+                    with contextlib.suppress(OSError):
+                        stream.close()
+
+    def spawn(self, argv, name, stdin=None):
         err = open(Path(self.workdir.name) / (name + ".err"), "w+")
         try:
-            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=err, preexec_fn=die_with_parent)
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.DEVNULL, stderr=err,
+                                    preexec_fn=die_with_parent)
         except BaseException:
             err.close()
             raise
@@ -612,6 +708,7 @@ class Hardware:
         return proc
 
     def stop_load(self):
+        self.set_io(0)      # the SSD reads idle; the process itself ends with the run (close)
         loads, self.loads = self.loads, []
         for _, proc in loads:
             try:
@@ -620,7 +717,7 @@ class Hardware:
                 proc.err.close()
 
     def check_loads(self):
-        for name, proc in self.loads:
+        for name, proc in [*self.loads, *([("SSD", self.ssd)] if self.ssd is not None else [])]:
             code = proc.poll()
             if code is None:
                 continue
@@ -628,6 +725,13 @@ class Hardware:
                 raise SafetyStop("GPU reached the %d C limit" % self.limits["gpu_c"])
             proc.err.seek(0)
             detail = proc.err.read().strip().splitlines()
+            if name == "SSD" and code == IO_NO_TARGET:
+                # Nowhere to read from is no reason to lose the run: go on without chipset I/O.
+                self.ssd_off = True
+                self.end_ssd()
+                self.report("warning", "No SSD reads in this run%s. It continues without them."
+                            % (" (%s)" % detail[-1][:200] if detail else ""))
+                continue
             raise RuntimeError("The %s load generator stopped (exit %s)%s" % (
                 name, code, ": " + detail[-1][:200] if detail else ""))
 
@@ -700,7 +804,10 @@ class Hardware:
         drops, self.drops = self.drops, 0
         gpu_c, gpu_w = cal.gpu()
         rpm = core.read_fans()
-        return dict(stalls_per_s=rate, usb_drops=drops if self.usb_name else None, cpu_w=self.cpu_w,
+        io = self.io.sample(time.monotonic()) if self.io else {}
+        net = [io.get(k) for k in ("net_rx_mbps", "net_tx_mbps") if io.get(k) is not None]
+        return dict(disk_read_mbps=io.get("disk_read_mbps"), disk_write_mbps=io.get("disk_write_mbps"),
+                    net_mbps=round(sum(net), 2) if net else None, stalls_per_s=rate, usb_drops=drops if self.usb_name else None, cpu_w=self.cpu_w,
                     gpu_w=gpu_w, gpu_c=gpu_c, cpu_c=cal.zone("x86_pkg_temp"), board_c=cal.zone("SEN3"),
                     profile=cal.rd(PROFILE), ac=mains_online(), **{f + "_rpm": rpm[f + "_rpm"] for f in FANS},
                     noise_db=self.meter.level() if self.meter is not None else None, **core.board_temps())
@@ -769,7 +876,7 @@ def run(a, levels, ladder, stop):
         saved = cal.snapshot()
         fans = cal.Fans(False)
         hw = Hardware(stop, saved, fans, usb_name=a.usb or None, bound_s=a.max_minutes * 60 + 600,
-                      mic=getattr(a, "mic", None))
+                      mic=getattr(a, "mic", None), report=report)
         # Keep partial samples private until the CSV can be published atomically.
         fh = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", newline="", dir=out.parent,
                                                               prefix=".autotune-", delete=False))
@@ -777,7 +884,8 @@ def run(a, levels, ladder, stop):
         writer.writerow(COLUMNS)
         preset = PRESETS[getattr(a, "preset", "full")]
         tuner = Tuner(hw, levels, ladder, report, writer, settle_s=a.settle, settle_max_s=a.settle_max,
-                      soak_s=a.soak, judge_s=a.judge,
+                      soak_s=a.soak, judge_s=a.judge, light_soak_min_s=getattr(a, "light_soak_min", None),
+                      light_soak_s=getattr(a, "light_soak", None),
                       rebalance=() if getattr(a, "no_rebalance", False) else preset["rebalance"],
                       warmup_s=a.warmup, max_s=a.max_minutes * 60)
         try:
@@ -811,6 +919,7 @@ def run(a, levels, ladder, stop):
                             table=table, levels=tuner.results, steps=tuner.steps,
                             ladder=[list(f) for f in tuner.ladder], method="quiet-first, heat-soaked",
                             settle_s=a.settle, settle_max_s=a.settle_max, soak_s=a.soak, judge_s=a.judge,
+                            light_soak_min_s=tuner.light_soak_min_s, light_soak_s=tuner.light_soak_s,
                             settle_slope=SETTLE_SLOPE, stall_limit=STALL_LIMIT, log=out.name)
             atomic_json(model_out, proposal)
             report("proposal", "Proposed table saved to %s" % model_out, table=table, levels=tuner.results,
@@ -826,7 +935,7 @@ def check_load(a, levels, stop):
     report = Reporter(a.panel_json)
     if mains_online() is not True:
         raise ValueError("Connect the power adapter first")
-    hw = Hardware(stop, counter=False, usb_name=None)
+    hw = Hardware(stop, counter=False, usb_name=None, report=report)
     try:
         hw.build_loadgen()
         for index, level in enumerate(levels, 1):
@@ -845,13 +954,16 @@ def check_load(a, levels, stop):
                 rows.append(s)
             hw.stop_load()
             tail = rows[len(rows) // 2:]
-            values = dict(target_gpu_w=level.gpu_w, cpu_threads=level.cpu_threads,
+            values = dict(target_gpu_w=level.gpu_w, cpu_threads=level.cpu_threads, io_mbps=level.io_mbps,
+                          disk_read_mbps=mean(r["disk_read_mbps"] for r in tail),
                           gpu_w=mean(r["gpu_w"] for r in tail), cpu_w=mean(r["cpu_w"] for r in tail),
                           gpu_c=max((r["gpu_c"] for r in rows if r["gpu_c"] is not None), default=None),
                           cpu_c=max((r["cpu_c"] for r in rows if r["cpu_c"] is not None), default=None))
-            report("check", "GPU target %.0f W: %s W measured, CPU %d threads: %s W, max GPU %s C, CPU %s C" % (
-                level.gpu_w, fmt(values["gpu_w"]), level.cpu_threads, fmt(values["cpu_w"]),
-                values["gpu_c"], values["cpu_c"]), index=index, **values)
+            report("check", "GPU target %.0f W: %s W measured, CPU %d threads: %s W, SSD target %g MB/s: %s "
+                   "read, max GPU %s C, CPU %s C" % (
+                       level.gpu_w, fmt(values["gpu_w"]), level.cpu_threads, fmt(values["cpu_w"]),
+                       level.io_mbps, fmt(values["disk_read_mbps"]), values["gpu_c"], values["cpu_c"]),
+                   index=index, **values)
         report("done", "Completed.", cancelled=False)
     finally:
         hw.close()
@@ -860,12 +972,20 @@ def check_load(a, levels, stop):
 def plan(a, levels, ladder):
     preset = PRESETS[a.preset]
     print("Preset: %s (about %s minutes, loud)." % (a.preset, preset["minutes"]))
-    print("Levels (coolest first): " + ", ".join("GPU %g W + %d CPU threads" % (lv.gpu_w, lv.cpu_threads)
-                                                  for lv in levels))
+    print("Levels (coolest first): " + ", ".join(
+        "%s + %d CPU thread%s%s%s" % ("GPU %g W" % lv.gpu_w if lv.gpu_w else "GPU idle", lv.cpu_threads,
+                                    "" if lv.cpu_threads == 1 else "s",
+                                    " in bursts" if lv.light and lv.cpu_threads else "",
+                                    " + SSD %g MB/s" % lv.io_mbps if lv.io_mbps else "") for lv in levels))
+    if not any(lv.io_mbps for lv in levels):
+        print("Chipset load: off (no SSD reads).")
     print("Fan ladder (cpu/gpu/middle %), climbed from quiet to loud: "
           + "  ".join("%d/%d/%d" % f for f in reversed(ladder)))
     print("Each level starts at the quietest floors and soaks up to %d s until the board and memory "
           "temperatures change by at most %.1f C/min; a stall raises the floors one step." % (a.soak, SETTLE_SLOPE))
+    if any(lv.light for lv in levels):
+        print("Light levels (GPU %d W or less) soak at least %d s and up to %d s."
+              % (LIGHT_GPU_W, a.light_soak_min, a.light_soak))
     print("Steps settle %d-%d s, then are judged on the next %d s%s; stops after %d minutes."
           % (a.settle, a.settle_max, a.judge, "; first level warms up %d s" % a.warmup if a.warmup else "",
              a.max_minutes))
@@ -893,16 +1013,23 @@ def plan(a, levels, ladder):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--preset", choices=sorted(PRESETS), default="full",
-                    help="full (about 60-120 min) or quick (about 30-50 min); sets the defaults below")
-    ap.add_argument("--levels", help="GPU watts:CPU threads, comma separated (full: %s; quick: %s)"
-                    % (LEVELS, PRESETS["quick"]["levels"]))
+                    help="full (about 95-195 min) or quick (about 40-80 min); sets the defaults below")
+    ap.add_argument("--levels", help="GPU watts:CPU threads[:SSD MB/s], comma separated; GPU 0 is no GPU "
+                    "load (full: %s; quick: %s)" % (LEVELS, PRESETS["quick"]["levels"]))
+    ap.add_argument("--io-mbps", type=float, metavar="N",
+                    help="SSD reads at every level that names no rate, MB/s over all NVMe disks (default %d)"
+                    % IO_MBPS)
+    ap.add_argument("--no-io", action="store_true", help="no SSD reads (same as --io-mbps 0)")
     ap.add_argument("--ladder", help="fan floors written loud to quiet, cpu,gpu,mid;... and climbed from the quiet end (default: the preset's ladder)")
     ap.add_argument("--settle", type=int, help="minimum seconds a fan mix settles before judging (full 180, quick 120)")
     ap.add_argument("--settle-max", type=int, help="longest settling while temperatures move (full 360, quick 240)")
     ap.add_argument("--soak", type=int, help="longest heat soak at a level's quietest floors (full 720, quick 480)")
+    ap.add_argument("--light-soak-min", type=int,
+                    help="shortest heat soak at a light level (GPU 25 W or less), settled or not (full 900, quick 600)")
+    ap.add_argument("--light-soak", type=int, help="longest heat soak at a light level (full 1200, quick 900)")
     ap.add_argument("--judge", type=int, help="judge each step on the next N seconds (full 120, quick 90)")
     ap.add_argument("--warmup", type=int, help="extra seconds of heat before the first level (default 0)")
-    ap.add_argument("--max-minutes", type=int, help="stop if the run takes longer (full 180, quick 75)")
+    ap.add_argument("--max-minutes", type=int, help="stop if the run takes longer (full 240, quick 100)")
     ap.add_argument("--usb", default="Volt 2", help="ALSA card name of the USB audio interface")
     ap.add_argument("--no-usb", dest="usb", action="store_const", const="", help="do not measure USB drops")
     ap.add_argument("--out", default=str(core.log_dir() / time.strftime("autotune-%Y%m%d-%H%M.csv")))
@@ -918,18 +1045,23 @@ def main(argv=None):
     mode.add_argument("--check-load", type=int, metavar="SECONDS", help="hold each level; fans untouched")
     a = ap.parse_args(argv)
     preset = PRESETS[a.preset]
-    for key in ("levels", "settle", "settle_max", "soak", "judge", "warmup", "max_minutes"):
+    for key in ("levels", "settle", "settle_max", "soak", "judge", "warmup", "max_minutes", "light_soak_min",
+                "light_soak", "io_mbps"):
         if getattr(a, key) is None:          # explicit options win over the preset
             setattr(a, key, preset[key])
+    if a.no_io:
+        a.io_mbps = 0
     try:
-        levels = parse_levels(a.levels)
+        if not 0 <= a.io_mbps <= 3000:
+            raise ValueError("--io-mbps must be 0-3000")
+        levels = parse_levels(a.levels, a.io_mbps)
         ladder = parse_ladder(a.ladder) if a.ladder else check_ladder(preset["ladder"])
     except ValueError as exc:
         ap.error(str(exc))
     if (a.judge < PERIOD or not 0 < a.settle <= a.settle_max <= a.soak or a.warmup < 0
-            or a.max_minutes <= 0):
-        ap.error("need --judge >= 2, 0 < --settle <= --settle-max <= --soak, --warmup >= 0 "
-                 "and a positive --max-minutes")
+            or a.max_minutes <= 0 or not 0 < a.light_soak_min <= a.light_soak):
+        ap.error("need --judge >= 2, 0 < --settle <= --settle-max <= --soak, 0 < --light-soak-min <= "
+                 "--light-soak, --warmup >= 0 and a positive --max-minutes")
     if a.check_load is not None and a.check_load < 2 * PERIOD:
         ap.error("--check-load needs at least 4 seconds")
     if a.plan:
@@ -945,8 +1077,8 @@ def main(argv=None):
     if not a.panel_json:
         print("\nLevel results:")
         for r in tuner.results:
-            print("  GPU %5.1f W (target %g), CPU %d threads: %s" % (
-                r["gpu_w"], r["target_gpu_w"], r["cpu_threads"],
+            print("  GPU %5.1f W (target %g), CPU %d threads, SSD %g MB/s: %s" % (
+                r["gpu_w"], r["target_gpu_w"], r["cpu_threads"], r["io_mbps"],
                 "%d/%d/%d %%" % tuple(r["floors"]) if r["clean"] else "never clean, 100/100/100 %"))
         if table:
             print("\nProposed table (service/config.example.json format):")
