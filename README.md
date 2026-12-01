@@ -600,6 +600,22 @@ middle of the range may run louder than after a full run. The proposal and the w
 Without the Volt 2 connected, the panel runs auto-tune with `--no-usb`: only the internal stall
 counter judges each step.
 
+**Reading the results.** The Calibrate tab lists one row per judged step:
+- **Settled after:** how long the step ran at its floors before judging began. A level's first step
+  is its heat soak; "not steady" means it reached its time limit first.
+- **Samples:** the readings in the judged window, one every 2 s (60 = 2 minutes).
+- **Board °C and Fans (rpm):** the board sensor at the end, and each fan's mean speed while judged.
+  The model log records the speeds as `fan_rpm`.
+- **One row per level:** expected when a level is clean at its quietest floors, because there is
+  nothing to climb.
+- **All steps clean:** the review shows a warning, because the table then only shows that the test
+  load ran clean, not that the floors are enough in daily use.
+
+The full run on 2026-11-30 is an example. Every level was clean at 0/0/0 %, yet the fans ran at
+about 5,300-6,800 rpm in 86 % of the run. The firmware sped them up whenever the board sensor
+reached about 55 °C and let them slow again at about 52 °C, above what the Performance curve asks
+for. In daily use at the same 0/0/0 table, USB drops still came back.
+
 **Quieter-mix search.** After a level's quietest clean ladder step, auto-tune moves 10, then 20
 points of airflow from the middle fan to the CPU and GPU fans, at the same heat and under the same
 stall rules. It keeps the quietest mix that stays clean. Background:

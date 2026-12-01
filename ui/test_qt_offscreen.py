@@ -270,8 +270,12 @@ def autotune_tests(w):
                   dict(kind='step', message='Level 1 of 1 · fans 100/100/100 %%', level=1, index=1, rung=0),
                   dict(kind='sample', message='Level 1 · 62 s', elapsed=62, phase='judge', run_s=600,
                        progress=0.3, row={}),
-                  dict(kind='result', message='r', name='Level 1 · 100/100/100 %%', samples=60, mean=0.0,
-                       peak=0.0, watts=159.0, usb_drops=0, stalled=False),
+                  dict(kind='result', message='r', name='Level 1 · 0/0/0 %%', samples=60, mean=2.5,
+                       peak=4.0, watts=159.0, usb_drops=3, stalled=True, settle_s=720.0, settled=False,
+                       board_c=80.05, fan_rpm=[5400, 5900, 5800]),
+                  dict(kind='result', message='r', name='Level 1 · 35/40/70 %%', samples=60, mean=0.0,
+                       peak=0.0, watts=159.0, usb_drops=0, stalled=False, settle_s=180.0, settled=True,
+                       board_c=78.0, fan_rpm=[5500, 6000, None]),
                   dict(kind='level-result', message='quietest clean fans 100/100/100 %%'),
                   dict(kind='restore', message='Saved Performance curves and enable flags restored.'),
                   dict(kind='proposal', message='Proposed', table=table, path=out + '.model.json'),
@@ -292,9 +296,15 @@ def autotune_tests(w):
         box.question.return_value = "yes"
         cal.start.click()
         check(wait_for(lambda: cal.process is None), "auto-tune child finished")
-        check(cal.results.columnCount() == 7 and cal.results.rowCount() == 1
-              and cal.results.item(0, 6).text() == "clean" and cal.results.item(0, 5).text() == "0",
-              "auto-tune step results show USB drops and the verdict")
+        row = lambda r: [cal.results.item(r, c).text() for c in range(cal.results.columnCount())]
+        check(cal.results.columnCount() == 10 and cal.results.rowCount() == 2
+              and row(0)[5:] == ["12.0 min · not steady", "80", "5400 / 5900 / 5800", "3", "stalls"]
+              and row(1)[5:] == ["3.0 min", "78", "5500 / 6000 / —", "0", "clean"],
+              "auto-tune steps show settling, board, fan speeds, USB drops and the verdict (%s)" % row(0))
+        check("0.4 °C/min" in cal.results.horizontalHeaderItem(5).toolTip()
+              and "firmware" in cal.results.horizontalHeaderItem(7).toolTip(), "new columns explain themselves")
+        check(cal.review_warning.isHidden() and "Nothing has been written yet" in cal.review_note.text(),
+              "a run that had to raise the fans gets no all-clean warning")
         check(cal.review.isVisible() and cal.proposed_table.rowCount() == 2
               and cal.proposed_table.item(1, 3).text() == "70", "review shows the proposed table")
         check(cal.current_table.rowCount() == 4 and "default" in cal.current_box.title(),
@@ -323,10 +333,21 @@ def autotune_tests(w):
             cal.write_model.click()
             check(wait_for(lambda: cal.writer is None) and "Written" in cal.review_status.text()
                   and cal.proposal is None and not cal.write_model.isEnabled(), "model written through pkexec")
+            check("Nothing has been written" not in cal.review_note.text()
+                  and "Each row's floors" in cal.review_note.text(), "the note no longer says nothing was written")
         publish(status, json.dumps(fand_sample(mode="off", table=table)))
         cal.show_proposal(table)
         check("reported by the fan service" in cal.current_box.title() and cal.current_table.rowCount() == 2,
               "current table comes from the running service when it reports one")
+        cal.consume(dict(kind="result", name="Older tool", samples=60, mean=0.0, peak=0.0, watts=40.0,
+                         usb_drops=0, stalled=False))
+        check(row(2)[5:] == ["—", "—", "—", "0", "clean"], "steps from an older auto-tune still show (%s)" % row(2))
+        cal.step_stalls = [False, False]
+        cal.show_proposal(table)
+        check(not cal.review_warning.isHidden() and "no stall and no USB drop" in cal.review_warning.text()
+              and "Nothing has been written yet" in cal.review_note.text(),
+              "a run that never stalled warns that its table is not proof for daily use")
+        screenshot(w, "autotune-all-clean.png")
         cal.discard.click()
         check(not cal.review.isVisible() and cal.proposal is None, "discard hides the proposal")
         cal.show_proposal([{"min_gpu_w": 5, "floors": [0, 0, 0]}])

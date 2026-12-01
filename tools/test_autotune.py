@@ -135,6 +135,7 @@ class SteppingTest(unittest.TestCase):
         self.assertFalse(clean["stalled"] or clean["early"])
         self.assertEqual((clean["settle_s"], clean["settled"], clean["samples"]), (120, True, 60),
                          "a steady board settles at the minimum, then the next 120 s are judged")
+        self.assertEqual(clean["fan_rpm"], [4000, 4200, 5000], "the judged window's mean fan speeds")
 
     def test_one_usb_drop_in_the_judged_part_is_a_stall(self):
         m = FakeMachine({160: 0})
