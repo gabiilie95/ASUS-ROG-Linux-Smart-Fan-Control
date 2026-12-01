@@ -400,7 +400,10 @@ class Tuner:
                        settled=is_settled,
                        board_slope=round(max(slopes.values(), key=abs), 2) if slopes else None,
                        watts=mean(r.get("gpu_w") for r in window), cpu_w=mean(r.get("cpu_w") for r in window),
-                       board_c=window[-1].get("board_c") if window else None)
+                       board_c=window[-1].get("board_c") if window else None,
+                       # What the fans really did: the firmware can run them faster than the floors ask.
+                       fan_rpm=[rpm if rpm is None else round(rpm)
+                                for rpm in (mean(r.get(f + "_rpm") for r in window) for f in FANS)])
         self.steps.append(verdict)
         self.report("result", "%s · %s · mean %s · peak %s stalls/s · %s USB drops · settled %s%s%s" % (
             verdict["name"], "stalls" if verdict["stalled"] else "clean",

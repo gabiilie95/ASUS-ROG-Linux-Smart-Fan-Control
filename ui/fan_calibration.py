@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFormL
                                QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QProgressBar,
                                QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 import rogcore as core
+from charts import STATUS
 from fan_auto import heading, label
 
 QUICK_AUTOTUNE = "Quick auto-tune (about 30-50 min, loud)"
@@ -19,7 +20,20 @@ MINUTES = {"quick": "30-50", "full": "60-120"}
 OFF_WAIT_S = 20     # how long to wait for the fan service to acknowledge Off before a setup run
 SAFETY_EXIT = 3     # autotune.py stopped at a safety limit; the reason is in its progress
 STEP_COLUMNS = ["Step", "Samples", "Mean stalls/s", "Peak stalls/s", "GPU power (W)"]
-AUTOTUNE_COLUMNS = STEP_COLUMNS + ["USB drops", "Verdict"]
+AUTOTUNE_COLUMNS = STEP_COLUMNS + ["Settled after", "Board °C", "Fans (rpm)", "USB drops", "Verdict"]
+AUTOTUNE_TIPS = {
+    "Samples": "Readings in the judged window, one every 2 s, after the step settled.",
+    "Settled after": "Time at these floors before judging began: until the board and memory temperatures "
+                     "changed by at most 0.4 °C/min, or the step's time limit (not steady). A level's first "
+                     "step is its heat soak.",
+    "Board °C": "Board sensor at the end of the judged window.",
+    "Fans (rpm)": "CPU / GPU / middle fan, mean of the judged window. The laptop's firmware can run them "
+                  "faster than the floors ask.",
+}
+ALL_CLEAN_NOTE = ("Every step was clean, so auto-tune never had to raise the fans: it saw no stall and no USB "
+                  "drop at any level. This table only shows that its test load ran clean at these floors, not "
+                  "that they are enough for daily use. The Fans column shows how fast the fans really ran; the "
+                  "laptop's firmware can speed them up whatever the floors ask.")
 CALIBRATE_COLUMNS = STEP_COLUMNS + ["Thermal response", "Assessment"]
 NOISE_COLUMN = "Noise dB(A)"
 TABLE_COLUMNS = ["From GPU W", "CPU %", "GPU %", "Middle %"]
@@ -33,6 +47,21 @@ def table_widget(columns):
     table.verticalHeader().setVisible(False)
     table.setAlternatingRowColors(True)
     return table
+
+
+def cell(value):
+    return "—" if value is None else f"{value:.2f}" if isinstance(value, float) else str(value)
+
+
+def autotune_cells(event):
+    """Settled after, board °C and fan speeds of one auto-tune step (older tools send none)."""
+    settle = event.get("settle_s")
+    settled = "—" if settle is None else f"{settle / 60:.1f} min" + (
+        "" if event.get("settled", True) else " · not steady")
+    board = event.get("board_c")
+    rpm = event.get("fan_rpm")
+    fans = "—" if not rpm else " / ".join("—" if v is None else f"{v:.0f}" for v in rpm)
+    return [settled, "—" if board is None else f"{board:.0f}", fans]
 
 
 def fill_fan_table(widget, rows):
@@ -54,7 +83,8 @@ class CalibrateTab(QWidget):
         self.action_in_progress = action_in_progress
         self.process = self.workspace = self.output_path = None
         self.writer = None
-        self.proposal = None
+        self.proposal = self.proposal_path = None
+        self.step_stalls = []      # each auto-tune step's verdict in this run: True when it stalled
         self.autotune = False
         self.autotune_kind = "full"
         self.proposal_preset = None
@@ -125,6 +155,12 @@ class CalibrateTab(QWidget):
 
         self.review = QGroupBox("Review the proposed fan table")
         review = QVBoxLayout(self.review)
+        self.review_warning = label()
+        # Qt draws a lone border-left only after "border: 0" gives every edge a style.
+        self.review_warning.setStyleSheet("border: 0; border-left: 3px solid %s; padding: 4px 8px;"
+                                          % STATUS["warm"])
+        self.review_warning.hide()
+        review.addWidget(self.review_warning)
         self.review_note = label()
         review.addWidget(self.review_note)
         side = QHBoxLayout()
@@ -352,10 +388,17 @@ class CalibrateTab(QWidget):
         self.process.errorOccurred.connect(self.process_error)
         self.stderr = self.outcome = ""
         self.index = self.total = 0
+        self.step_stalls = []
         self.results.setColumnCount(0)
         columns = (AUTOTUNE_COLUMNS if auto else CALIBRATE_COLUMNS) + ([NOISE_COLUMN] if self.noise else [])
         self.results.setColumnCount(len(columns))
         self.results.setHorizontalHeaderLabels(columns)
+        header = self.results.horizontalHeader()
+        for col, name in enumerate(columns):
+            self.results.horizontalHeaderItem(col).setToolTip(AUTOTUNE_TIPS.get(name, "") if auto else "")
+            # Auto-tune has more columns: numbers take what they need and the step name the rest.
+            header.setSectionResizeMode(col, QHeaderView.Stretch if col == 0 or not auto
+                                        else QHeaderView.ResizeToContents)
         self.results.setRowCount(0)
         self.progress.setValue(0)
         self.set_running(True)
@@ -405,13 +448,12 @@ class CalibrateTab(QWidget):
         elif kind == "result":
             row = self.results.rowCount()
             self.results.insertRow(row)
-            keys = ["name", "samples", "mean", "peak", "watts"]
+            cells = [cell(event[key]) for key in ("name", "samples", "mean", "peak", "watts")]
             if self.autotune:
-                keys += ["usb_drops", "stalled"]
-            for col, key in enumerate(keys):
-                v = event[key]
-                text = ("stalls" if v else "clean") if key == "stalled" else \
-                    "—" if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)
+                self.step_stalls.append(bool(event["stalled"]))
+                cells += autotune_cells(event) + [cell(event["usb_drops"]),
+                                                  "stalls" if event["stalled"] else "clean"]
+            for col, text in enumerate(cells):
                 self.results.setItem(row, col, QTableWidgetItem(text))
             if not self.autotune:      # auto-tune steps carry their own verdict columns
                 self.show_analysis(row, event)
@@ -514,16 +556,23 @@ class CalibrateTab(QWidget):
         self.proposed_box.setTitle("Proposed by %s auto-tune" % self.autotune_kind)
         fill_fan_table(self.current_table, current)
         fill_fan_table(self.proposed_table, self.proposal)
-        self.review_note.setText(
-            "Nothing has been written yet. Each row's floors (percent of full speed) apply from its GPU "
-            "power up to the next row; they raise the base curve, never lower it. Write model installs "
-            "the proposal as /etc/rog-fand/model.json (password needed) and restarts the fan service."
-            + (" Proposal and step results: %s" % path if path else ""))
+        self.proposal_path = path
+        self.review_note.setText(self.review_text())
+        self.review_warning.setText(ALL_CLEAN_NOTE)
+        self.review_warning.setVisible(bool(self.step_stalls) and not any(self.step_stalls))
         self.review_status.setText("")
         self.write_model.setEnabled(True)
         self.discard.setEnabled(True)
         self.review.setVisible(True)
         self.proposalChanged.emit(True)
+
+    def review_text(self, written=False):
+        text = ("Each row's floors (percent of full speed) apply from its GPU power up to the next row; "
+                "they raise the base curve, never lower it.")
+        if not written:
+            text = ("Nothing has been written yet. " + text + " Write model installs the proposal as "
+                    "/etc/rog-fand/model.json (password needed) and restarts the fan service.")
+        return text + (" Proposal and step results: %s" % self.proposal_path if self.proposal_path else "")
 
     def discard_proposal(self):
         if self.writer:
@@ -567,6 +616,7 @@ class CalibrateTab(QWidget):
         if code == 0:
             self.proposal = None
             self.proposalChanged.emit(False)
+            self.review_note.setText(self.review_text(written=True))
             self.review_status.setText("Written to /etc/rog-fand/model.json. The fan service restarted "
                                        "with the new table; check its mode on the Overview.")
             current, source = core.current_table()
