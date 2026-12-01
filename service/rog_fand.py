@@ -48,7 +48,15 @@ ESSENTIAL = ("gpu_w", "cpu_c", "board_c", "cpu_rpm", "gpu_rpm", "mid_rpm")
 MISSING_LIMIT = 3
 # Timing defaults before 2026-11-17. An installed config.json was generated as a full copy of the
 # example, so values equal to these are treated as unset and pick up the current defaults.
-OLD_TIMING_DEFAULTS = {"fall_s": 60, "hold_s": 60, "down_step_s": 20, "clean_s": 1800}
+OLD_TIMING_DEFAULTS = {"fall_s": (60,), "hold_s": (60,), "down_step_s": (20,), "clean_s": (1800, 900)}
+# Learned state file format. Version 1 was {"margins": {table row: points}} without a version.
+STATE_VERSION = 2
+NOISE_EXPONENT = 5      # fan sound power grows roughly with speed^5; same value as tools/autotune.py
+BOOST = (10, 10, 20)    # temporary extra for the sample that sees the drops, middle-heavy
+GPU_BAND_HYST_W = 5
+BOARD_BAND_HYST_C = 3
+REPEAT_BOOST_S = 600    # a second boost in the same situation this soon doubles the step up
+MAX_LEVEL = 300         # three fans at 100
 
 
 def atomic_write(path, text, mode=0o600, owner=None):
@@ -85,6 +93,19 @@ def triple(values, low=0, high=100):
     if not isinstance(values, (list, tuple)) or len(values) != 3:
         raise ValueError("expected three values in cpu/gpu/mid order")
     return tuple(number(v, low, high) for v in values)
+
+
+def multiple(value, low=0, high=MAX_LEVEL):
+    if type(value) != int or not low <= value <= high or value % 5:
+        raise ValueError(f"expected a multiple of 5 between {low} and {high}")
+    return value
+
+
+def band_edges(values, low, high):
+    if (not isinstance(values, list) or len(values) > 8
+            or any(a >= b for a, b in zip(values, values[1:]))):
+        raise ValueError("expected up to eight increasing band edges")
+    return [number(v, low, high) for v in values]
 
 
 def validate_base(base):
@@ -130,6 +151,12 @@ def config(installed=False):
     number(cfg["max_up_step"], 5, 100)
     number(cfg["hot_board_c"], 30, 110)
     number(cfg["quick_boost_drops"], 1, 1e6)
+    band_edges(cfg["learn_gpu_bands_w"], 1, 1000)
+    band_edges(cfg["learn_board_bands_c"], 20, 110)
+    for k in ("learn_up_step", "learn_down_step"):
+        multiple(cfg[k], 5)
+    number(cfg["learn_probe_s"], 60, 2592000)
+    triple(cfg["learn_cap"])
     if type(cfg["log_csv"]) != bool:
         raise ValueError("log_csv must be a boolean")
     profiles = cfg["profiles"]
@@ -191,7 +218,8 @@ def write_model(text, preset=None):
 
 def migrate_timing(overrides):
     """Drop timing values that are just the old defaults, so updates bring the new ones."""
-    return {k: v for k, v in overrides.items() if OLD_TIMING_DEFAULTS.get(k, object()) != v}
+    return {k: v for k, v in overrides.items()
+            if not any(type(v) in (int, float) and v == old for old in OLD_TIMING_DEFAULTS.get(k, ()))}
 
 
 def parse_mode(raw):
@@ -268,95 +296,375 @@ class Ramp:
         return self.floors
 
 
+def row_for(table, watts):
+    return next(row for row in reversed(table) if row["min_gpu_w"] <= watts)
+
+
+def band(value, edges, current, hyst):
+    """Lower edge of the band `value` is in (0 below the first edge). Going up happens at the edge;
+    leaving `current` downwards needs `hyst` below its edge, so a reading on an edge does not flip."""
+    new = max([0] + [e for e in edges if value >= e])
+    return current if current is not None and new < current < value + hyst else new
+
+
+def span(low, edges):
+    return [low, next((e for e in edges if e > low), None)]
+
+
+def spread(row_floors, level, weights, cap):
+    """The table row's floors plus `level` airflow points, handed out in 5-point steps. Each step goes
+    to the fan where it adds the least noise (weight * speed^5; ties go cpu, gpu, mid), so the three
+    rise together and the weighted middle fan trails. No fan passes its cap or drops below the row."""
+    floors = list(row_floors)
+    for _ in range(int(level) // 5):
+        costs = [(w * (((p + 5) / 100) ** NOISE_EXPONENT - (p / 100) ** NOISE_EXPONENT), i)
+                 for i, (p, w, top) in enumerate(zip(floors, weights, cap)) if p + 5 <= top]
+        if not costs:
+            break
+        floors[min(costs)[1]] += 5
+    return tuple(floors)
+
+
+def cap_level(row_floors, cap):
+    """The level at which spread() has every fan at its cap."""
+    return sum(max(0, int(top - p) // 5 * 5) for p, top in zip(row_floors, cap))
+
+
+class Memory:
+    """What auto mode has learned, per situation. A cell is a GPU-power band and a board-temperature
+    band ("<gpu edge>|<board edge>"), independent of the table rows, so a new table keeps the memory.
+    `level` is the added airflow (points over the three fans together), `bad` the highest level that
+    still dropped packets, `clean_s` the clean streaming time at the current level."""
+    BLANK = dict(level=0, bad=None, clean_s=0, probe_n=0, probed=False, drops=0, last_drop=None)
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.cells = {}
+        self.recent = {}          # per cell, this run only: last boost time, boosts at the cap
+        self.notes = []           # journal events for the caller to publish
+        self.urgent = self.dirty = self.unreadable = False
+
+    def keys(self):
+        return {f"{g:g}|{b:g}" for g in [0, *self.cfg["learn_gpu_bands_w"]]
+                for b in [0, *self.cfg["learn_board_bands_c"]]}
+
+    @classmethod
+    def load(cls, raw, cfg):
+        """Tolerant: whatever is malformed is dropped, the rest is kept."""
+        memory = cls(cfg)
+        if isinstance(raw, dict) and "version" not in raw and "margins" in raw:
+            memory.migrate(raw["margins"])
+        elif not isinstance(raw, dict) or type(raw.get("version")) != int or raw["version"] != STATE_VERSION:
+            memory.unreadable = True
+        else:
+            cells = raw.get("cells")
+            for key in memory.keys() & (cells.keys() if isinstance(cells, dict) else set()):
+                try:
+                    c = {**cls.BLANK, **cells[key]}
+                    if c.keys() != cls.BLANK.keys():
+                        raise ValueError("unknown cell field")
+                    multiple(c["level"])
+                    if c["bad"] is not None:
+                        multiple(c["bad"])
+                    number(c["clean_s"], 0, 1e9)
+                    for k in ("probe_n", "drops"):
+                        if type(c[k]) != int or not 0 <= c[k] <= 1e9:
+                            raise ValueError(f"invalid {k}")
+                    if type(c["probed"]) != bool or not (c["last_drop"] is None or (
+                            isinstance(c["last_drop"], str) and len(c["last_drop"]) <= 40)):
+                        raise ValueError("invalid cell")
+                except (TypeError, ValueError):
+                    continue
+                memory.cells[key] = c
+            try:
+                old = validate_table(raw["table"])
+            except (KeyError, TypeError, ValueError):
+                old = cfg["table"]
+            memory.rebase(old)
+        return memory
+
+    def migrate(self, margins):
+        """Version 1 kept one margin per table row, added to all three fans."""
+        for gpu in [0, *self.cfg["learn_gpu_bands_w"]]:
+            try:
+                margin = number(margins[str(row_for(self.cfg["table"], gpu)["min_gpu_w"])], 0, 20)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+            if margin > 0:
+                for board in [0, *self.cfg["learn_board_bands_c"]]:
+                    self.cells[f"{gpu:g}|{board:g}"] = dict(self.BLANK, level=math.ceil(3 * margin / 5) * 5)
+        self.urgent = bool(self.cells)
+
+    def rebase(self, old_table):
+        """After a table change, keep each cell's floors: the smallest level that gives every fan at
+        least its old learned floor, and as `bad` the highest level that gives no fan more than the
+        old bad floors."""
+        weights, cap = self.cfg["noise_weights"], self.cfg["learn_cap"]
+        for key, c in self.cells.items():
+            gpu = float(key.split("|")[0])
+            old, new = row_for(old_table, gpu)["floors"], row_for(self.cfg["table"], gpu)["floors"]
+            if list(old) == list(new):
+                continue
+            levels = {level: spread(new, level, weights, cap) for level in range(0, cap_level(new, cap) + 5, 5)}
+            wanted = spread(old, c["level"], weights, cap)
+            c["level"] = next((level for level, floors in levels.items()
+                               if all(a >= b for a, b in zip(floors, wanted))), max(levels))
+            if c["bad"] is not None:
+                was = spread(old, c["bad"], weights, cap)
+                c["bad"] = max((level for level, floors in levels.items()
+                                if all(a <= b for a, b in zip(floors, was))), default=None)
+            c["clean_s"] = 0
+            self.urgent = True
+
+    def dump(self):
+        return dict(version=STATE_VERSION, table=self.cfg["table"],
+                    cells={k: dict(c, clean_s=round(c["clean_s"])) for k, c in sorted(self.cells.items())
+                           if c != self.BLANK})
+
+    def level(self, key):
+        return self.cells[key]["level"] if key in self.cells else 0
+
+    def floor(self, c):
+        """A cell never steps down to within one step of a level that dropped."""
+        return 0 if c["bad"] is None else c["bad"] + self.cfg["learn_down_step"]
+
+    def wait(self, c):
+        """Clean streaming seconds its current level needs before the next step down (None: none due)."""
+        if c["level"] > self.floor(c):
+            return self.cfg["clean_s"]
+        # Held just above a level that dropped: try below it only rarely, and back off after a failure.
+        return None if c["bad"] is None else self.cfg["learn_probe_s"] * 2 ** min(c["probe_n"], 6)
+
+    def rise(self, key, now, cap):
+        """A drop boost in this cell: remember the level as bad and add airflow."""
+        c = self.cells.setdefault(key, dict(self.BLANK))
+        recent = self.recent.setdefault(key, dict(boost_at=None, at_cap=0))
+        old = c["level"]
+        if old >= cap:
+            recent["at_cap"] += 1
+            if recent["at_cap"] == 3:
+                self.notes.append(f"learned {key}: drops persist at full airflow; probably not cooling")
+        again = recent["boost_at"] is not None and now - recent["boost_at"] < REPEAT_BOOST_S
+        recent["boost_at"] = now
+        if c["probed"]:
+            c["probe_n"] += 1
+        step = self.cfg["learn_up_step"] * (2 if again else 1)
+        # Drops even at full airflow say more air is not the cure here, so no level is known to be
+        # safe: forget the bound and let the hourly steps down bring the fans back once drops stop,
+        # instead of holding them at the cap until a probe many hours later.
+        bad = None if old >= cap else max(old, c["bad"] or 0)
+        c.update(bad=bad, level=max(old, min(cap, old + step)), clean_s=0,
+                 probed=False, drops=c["drops"] + 1,
+                 last_drop=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        self.urgent = True
+        if c["level"] != old:
+            self.notes.append(f"learned {key}: level {old} -> {c['level']} (drops)")
+
+    def clean(self, key, seconds):
+        """Clean streaming time at this cell's own airflow; enough of it steps the level down."""
+        c = self.cells.get(key)
+        wait = c and self.wait(c)
+        if wait is None:
+            return
+        c["clean_s"] += seconds
+        self.dirty = True
+        if c["clean_s"] < wait:
+            return
+        why = f"clean {c['clean_s'] / 60:.0f} min"
+        if c["level"] <= self.floor(c):
+            # Probe: allow one step below the level that once dropped. A drop there raises it again.
+            step = self.cfg["learn_down_step"]
+            c.update(bad=c["bad"] - step if c["bad"] >= step else None, probed=True)
+            why = f"probe after {c['clean_s'] / 3600:.0f} h clean"
+        old = c["level"]
+        c.update(level=min(old, max(self.floor(c), old - self.cfg["learn_down_step"])), clean_s=0)
+        self.recent.get(key, {})["at_cap"] = 0
+        self.urgent = True
+        self.notes.append(f"learned {key}: level {old} -> {c['level']} ({why})")
+
+
 class Policy:
-    def __init__(self, cfg, saved=None):
+    def __init__(self, cfg, memory=None):
         self.cfg = cfg
         self.gpu = self.heat = self.last = None
-        self.margins = {str(row["min_gpu_w"]): 0 for row in cfg["table"]}
-        if saved is not None:
-            for key in self.margins.keys() & saved.keys():
-                self.margins[key] = number(saved[key], 0, 20)
+        self.memory = memory or Memory(cfg)
+        self.gpu_band = self.board_band = 0
+        self.cell, self.cell_since = "0|0", None
+        self.row = cfg["table"][0]
+        self.last_boost = None
         self.reset_control()
 
     def reset_control(self):
         self.mode = None
         self.ramp = Ramp()
         self.bad_samples = 0
-        self.clean_since = self.clean_bin = None
+        self.settled = None       # the cell of the previous controlled sample
+
+    @property
+    def margins(self):
+        """The pre-0.9 status field, for older panels: per table row, a third of its highest level."""
+        table = self.cfg["table"]
+        out = {str(row["min_gpu_w"]): 0 for row in table}
+        for key, c in self.memory.cells.items():
+            row = str(row_for(table, float(key.split("|")[0]))["min_gpu_w"])
+            out[row] = max(out[row], round(c["level"] / 3, 2))
+        return out
+
+    def learning(self, now):
+        """The current cell and everything learned, for status.json."""
+        cfg, memory = self.cfg, self.memory
+        c = memory.cells.get(self.cell, memory.BLANK)
+        wait = memory.wait(c)
+        floors = spread(self.row["floors"], c["level"], cfg["noise_weights"], cfg["learn_cap"])
+        return dict(cell=self.cell, gpu_band=span(self.gpu_band, cfg["learn_gpu_bands_w"]),
+                    board_band=span(self.board_band, cfg["learn_board_bands_c"]),
+                    level=c["level"], bad=c["bad"], added=[a - b for a, b in zip(floors, self.row["floors"])],
+                    clean_s=round(c["clean_s"]), held=c["bad"] is not None and c["level"] <= memory.floor(c),
+                    next_down_s=None if wait is None else max(0, round(wait - c["clean_s"])),
+                    in_cell_s=0 if self.cell_since is None else round(now - self.cell_since),
+                    edges=dict(gpu_w=cfg["learn_gpu_bands_w"], board_c=cfg["learn_board_bands_c"]),
+                    cells=memory.dump()["cells"])
 
     def step(self, now, gpu, cpu, *, active=False, traffic=False, drops=0, degraded=False,
              mode="auto", controlled=True, board=None):
+        cfg = self.cfg
         dt = 0 if self.last is None else max(0, now - self.last)
         self.last = now
-        self.gpu = smooth(self.gpu, gpu, dt, self.cfg)
+        self.gpu = smooth(self.gpu, gpu, dt, cfg)
         total = None if gpu is None or cpu is None else gpu + cpu
-        self.heat = smooth(self.heat, total, dt, self.cfg)
+        self.heat = smooth(self.heat, total, dt, cfg)
         if not controlled or mode == "off":
             self.reset_control()
             return ZERO, None
 
-        row = next(row for row in reversed(self.cfg["table"])
-                   if row["min_gpu_w"] <= (self.gpu or 0))
-        key = str(row["min_gpu_w"])
-        margin = self.margins[key] if gpu is not None else 0
+        row = self.row = row_for(cfg["table"], self.gpu or 0)
+        # A missing reading keeps the last band; learning then waits (see `learn`).
+        if self.gpu is not None:
+            self.gpu_band = band(self.gpu, cfg["learn_gpu_bands_w"], self.gpu_band, GPU_BAND_HYST_W)
+        if board is not None:
+            self.board_band = band(board, cfg["learn_board_bands_c"], self.board_band, BOARD_BAND_HYST_C)
+        key = f"{self.gpu_band:g}|{self.board_band:g}"
+        if key != self.cell or self.cell_since is None:
+            self.cell, self.cell_since = key, now
         auto = mode == "auto"
+        learn = auto and gpu is not None and board is not None and not degraded
         # The user picking another mode is a decision, not a load dip: no hold before stepping down.
         mode_changed = self.mode is not None and mode != self.mode
         self.mode = mode
         self.bad_samples = self.bad_samples + 1 if active and drops and auto else 0
         # Two drop samples in a row, or one large burst (real stalls skip hundreds of packets).
-        boosted = self.bad_samples >= 2 or (active and auto and drops >= self.cfg["quick_boost_drops"])
+        boosted = self.bad_samples >= 2 or (active and auto and drops >= cfg["quick_boost_drops"])
+        weights, cap = cfg["noise_weights"], cfg["learn_cap"]
+        level = self.memory.level(key) if gpu is not None else 0
+        # The table stays the minimum: learned airflow is only ever added to the row.
+        learned = spread(row["floors"], level, weights, cap)
         event = None
         if boosted:
-            if gpu is not None:
-                self.margins[key] = min(20, self.margins[key] + 5)
             self.bad_samples = 0
             event = "USB drop boost"
-        if auto and active and traffic and not drops and not degraded and gpu is not None:
-            if self.clean_bin != key:
-                self.clean_bin, self.clean_since = key, now
-            elif now - self.clean_since >= self.cfg["clean_s"]:
-                self.margins[key] = max(0, self.margins[key] - 2.5)
-                self.clean_since = now
-        else:
-            self.clean_since = self.clean_bin = None
+            if learn:
+                self.memory.rise(key, now, cap_level(row["floors"], cap))
+            after = self.memory.cells.get(key, Memory.BLANK)
+            self.last_boost = dict(
+                cell=key, in_cell_s=now - self.cell_since, drops=drops, smoothed_gpu_w=self.gpu,
+                floors=self.ramp.floors, level=(level, after["level"] if gpu is not None else 0),
+                bad=after["bad"], target=spread(row["floors"], after["level"], weights, cap))
+        elif (learn and active and traffic and not drops and key == self.settled
+              # Leftover airflow from a boost, a preset or a hotter cell proves nothing about this level.
+              and all(abs(have - want) <= 5 for have, want in zip(self.ramp.floors, learned))):
+            self.memory.clean(key, min(dt, 10))
+        self.settled = key
 
         if auto:
-            # A boost adds 10/10/20 to the previous baseline; learn the new baseline for later.
-            if not boosted and gpu is not None:
-                margin = self.margins[key]
-            target = [v + margin for v in row["floors"]]
+            # A boost adds 10/10/20 to the previous baseline; the level learned from it applies next.
+            target = list(learned)
         else:
             target = list(PRESETS[mode.removeprefix("preset:")])
         if degraded or gpu is None:
-            target = [max(v, floor) for v, floor in zip(target, self.cfg["fallback"])]
+            target = [max(v, floor) for v, floor in zip(target, cfg["fallback"])]
         if boosted:
-            target = [v + extra for v, extra in zip(target, (10, 10, 20))]
-        return self.ramp.step([min(100, v) for v in target], now, self.cfg, board, mode_changed), event
+            target = [v + extra for v, extra in zip(target, BOOST)]
+        return self.ramp.step([min(100, v) for v in target], now, cfg, board, mode_changed), event
 
 
-def replay(path, cfg):
-    policy = Policy(cfg)
+def drop_report(values, board, info):
+    """One journal line with the conditions of a drop boost (`info` is Policy.last_boost), so a
+    stutter can be traced to its load, temperatures and airflow afterwards."""
+    def show(v):
+        if isinstance(v, (list, tuple)):
+            return "/".join(show(x) for x in v)
+        return "-" if v is None else f"{round(v, 1):g}" if type(v) in (int, float) else str(v)
+    fields = dict(cell=info["cell"], in_cell_s=round(info["in_cell_s"]), drops=info["drops"],
+                  gpu_w=values.get("gpu_w"), smoothed_gpu_w=info["smoothed_gpu_w"],
+                  cpu_w=values.get("cpu_w"), board_c=values.get("board_c"), cpu_c=values.get("cpu_c"),
+                  gpu_c=values.get("gpu_c"), rpm=[values.get(fan + "_rpm") for fan in FANS],
+                  floors=info["floors"], level="->".join(show(v) for v in info["level"]), bad=info["bad"],
+                  target=info["target"], profile=values.get("profile"), **board)
+    return "drop conditions: " + " ".join(f"{k}={show(v)}" for k, v in fields.items())
+
+
+def load_memory(path, cfg):
+    """The learned state, or a fresh one. An unusable file is kept as state.json.bad for inspection
+    and must never stop the service from starting."""
+    try:
+        memory = Memory.load(read_json(path), cfg)
+    except FileNotFoundError:
+        return Memory(cfg)
+    except (OSError, ValueError):
+        memory = Memory(cfg)
+        memory.unreadable = True
+    if memory.unreadable:
+        try:
+            os.replace(path, path.with_name(path.name + ".bad"))
+        except OSError:
+            pass
+        memory.notes.append("learned state unreadable; starting fresh")
+    return memory
+
+
+def replay(path, cfg, memory=None):
+    """Run the policy over recorded samples: one CSV, or a directory of them in name order. The
+    service's own CSVs (log_csv) also carry audio and drops, so learning is replayed too. Their
+    `skipped` column includes stream warm-up skips, which the live service ignores, and the mode is
+    not recorded (auto is assumed)."""
+    policy = Policy(cfg, memory)
     previous_t = None
     now = 0
-    with path.open(newline="") as src:
-        rows = csv.DictReader(src)
-        if not {"t", "gpu_w"} <= set(rows.fieldnames or []):
-            raise ValueError("CSV needs t and gpu_w columns")
-        for row in rows:
-            stamp = datetime.strptime(row["t"], "%H:%M:%S")
-            seconds = stamp.hour * 3600 + stamp.minute * 60 + stamp.second
-            if previous_t is not None:
-                now += (seconds - previous_t) % 86400
-            previous_t = seconds
-            try:
-                gpu = number(float(row["gpu_w"]), 0, 1000)
-            except (TypeError, ValueError):
-                gpu = None
-            # These logs predate RAPL and usbmon. Exercise GPU feed-forward on their timeline.
-            floors, _ = policy.step(now, gpu, None)
-            yield dict(t=row["t"], gpu_w=gpu, smoothed_gpu_w=rounded(policy.gpu),
-                       floors=dict(zip(FANS, floors)))
+    for file in sorted(path.glob("*.csv")) if path.is_dir() else [path]:
+        with file.open(newline="") as src:
+            rows = csv.DictReader(src)
+            fields = set(rows.fieldnames or [])
+            if not {"t", "gpu_w"} <= fields:
+                raise ValueError("CSV needs t and gpu_w columns")
+            feedback = {"audio_active", "skipped"} <= fields
+            for row in rows:
+                def value(name, high=1000):
+                    try:
+                        return number(float(row[name]), 0, high)
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                stamp = datetime.strptime(row["t"], "%H:%M:%S")
+                seconds = stamp.hour * 3600 + stamp.minute * 60 + stamp.second
+                if previous_t is not None:
+                    now += (seconds - previous_t) % 86400
+                previous_t = seconds
+                gpu = value("gpu_w")
+                extra = {}
+                if feedback:
+                    active = row["audio_active"] == "True"
+                    extra = dict(active=active, traffic=active, drops=int(value("skipped", 1e9) or 0))
+                # Older logs predate RAPL and usbmon, and call the board sensor sen3.
+                floors, event = policy.step(
+                    now, gpu, value("cpu_w"), board=value("board_c" if "board_c" in fields else "sen3", 150),
+                    controlled=row.get("profile") in (None, *cfg["profiles"]), **extra)
+                events = [e for e in (event, *policy.memory.notes) if e]
+                policy.memory.notes.clear()
+                out = dict(t=row["t"], gpu_w=gpu, smoothed_gpu_w=rounded(policy.gpu),
+                           floors=dict(zip(FANS, floors)), cell=policy.cell,
+                           level=policy.memory.level(policy.cell), event="; ".join(events) or None)
+                if feedback:
+                    out["drops"] = extra["drops"]
+                yield out
 
 
 def rounded(value):
@@ -552,14 +860,10 @@ def init_mode(cfg):
 def run_service(dry, duration):
     cfg = config(installed=not dry)
     actuator = None if dry else Actuator()
-    saved = {}
+    memory = Memory(cfg) if dry else load_memory(STATE / "state.json", cfg)
     if not dry:
-        try:
-            saved = read_json(STATE / "state.json")["margins"]
-        except FileNotFoundError:
-            pass
         mode_path = init_mode(cfg)
-    policy = Policy(cfg, saved)
+    policy = Policy(cfg, memory)
     sensors = Sensors()
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -577,7 +881,11 @@ def run_service(dry, duration):
         events.append({"t": timestamp, "message": message})
         logging.info("%s", message)
 
-    start = time.monotonic()
+    def save():
+        memory.urgent = memory.dirty = False
+        atomic_write(STATE / "state.json", json.dumps(memory.dump()) + "\n")
+
+    start = saved_at = time.monotonic()
     until = start + duration if duration else math.inf
     try:
         usbmon.start()
@@ -614,7 +922,6 @@ def run_service(dry, duration):
             if problems != last_problems:
                 event(", ".join(problems) if problems else "all sensors available")
                 last_problems = problems
-            before = policy.margins.copy()
             controlled = profile in cfg["profiles"]
             gpu, degraded = gaps.update(values)
             floors, boost = policy.step(
@@ -625,10 +932,14 @@ def run_service(dry, duration):
                 degraded=degraded, mode=mode, controlled=controlled, board=values.get("board_c"))
             if boost:
                 event(boost)
-            if before != policy.margins:
-                event(f"GPU-bin margins: {policy.margins}")
-                if not dry:
-                    atomic_write(STATE / "state.json", json.dumps({"margins": policy.margins}))
+                logging.info("%s", drop_report(values, board, policy.last_boost))
+            for note in memory.notes:
+                event(note)
+            memory.notes.clear()
+            # A level change is saved at once; clean time only now and then (and when stopping).
+            if not dry and (memory.urgent or (memory.dirty and now - saved_at >= 300)):
+                save()
+                saved_at = now
             applied = manual_control = False
             if actuator:
                 if profile != actuated:
@@ -670,7 +981,8 @@ def run_service(dry, duration):
                           controlled=controlled, profiles=cfg["profiles"], board_temps=board,
                           sensors=values, unavailable=problems, degraded=degraded, heat_w=rounded(policy.heat),
                           smoothed_gpu_w=rounded(policy.gpu), floors=dict(zip(FANS, floors)), table=cfg["table"],
-                          applied=applied, manual_control=manual_control, margins=policy.margins, usb=usb, events=list(events))
+                          applied=applied, manual_control=manual_control, margins=policy.margins,
+                          learning=policy.learning(now), usb=usb, events=list(events))
             if dry:
                 print(json.dumps(status), flush=True)
             else:
@@ -681,6 +993,11 @@ def run_service(dry, duration):
     finally:
         stop.set()
         try:
+            if not dry and (memory.urgent or memory.dirty):
+                try:
+                    save()
+                except OSError as exc:      # must not keep the curves from being restored
+                    logging.warning("learned state not saved: %s", exc)
             if actuator and not actuator.restore():
                 logging.warning("restore pending for %s; select it and run --restore",
                                 ", ".join(actuator.pending()))
@@ -694,7 +1011,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="read sensors and print JSON only")
-    modes.add_argument("--replay", type=Path, metavar="CSV", help="replay recorded GPU decisions")
+    modes.add_argument("--replay", type=Path, metavar="CSV", help="replay a recorded CSV, or a directory of them")
     modes.add_argument("--restore", action="store_true", help="finish a pending base restore")
     modes.add_argument("--write-model", metavar="JSON", help="install an auto-tune table (root)")
     modes.add_argument("--restore-on-stop", action="store_true",
@@ -708,8 +1025,13 @@ def main(argv=None):
     if args.seconds is not None and (not args.dry_run or args.seconds <= 0):
         parser.error("--seconds requires --dry-run and a positive duration")
     if args.replay:
-        for row in replay(args.replay, config()):
+        cfg = config()
+        memory, feedback = Memory(cfg), False
+        for row in replay(args.replay, cfg, memory):
+            feedback = feedback or "drops" in row
             print(json.dumps(row))
+        if feedback:    # only the service's own CSVs carry audio, so only they can teach anything
+            print(json.dumps({"learned": memory.dump()}))
     elif args.dry_run:
         run_service(True, args.seconds)
     elif os.geteuid() != 0:

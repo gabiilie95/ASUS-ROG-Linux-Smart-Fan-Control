@@ -2,6 +2,7 @@
 history chart and the fan calibration setup."""
 from collections import deque
 import json
+import math
 import os
 import sys
 import time
@@ -70,6 +71,44 @@ def metric(value, unit):
 
 def first(*values):
     return next((v for v in values if v is not None), None)
+
+
+def band_label(low, high, unit):
+    if high is None:
+        return f"≥{low:g} {unit}"
+    return f"{low:g}–{high:g} {unit}" if low else f"<{high:g} {unit}"
+
+
+def learned_text(s):
+    """The "Learned airflow" value: the current situation, what happens next, and up to four other
+    situations with airflow added. Services before 0.9 report one margin per table row instead."""
+    learning = s.get("learning")
+    if learning is None:
+        margins = sorted(s.get("margins", {}).items(), key=lambda x: float(x[0]))
+        pairs = [f"≥{w} W +{v:g} pp" for w, v in margins]
+        return "\n".join("   ".join(pairs[i:i + 2]) for i in range(0, len(pairs), 2)) or "—"
+    def situation(gpu, board):
+        return band_label(*gpu, "W") + " · " + band_label(*board, "°C")
+    lines = ["Now: %s  +%s" % (situation(learning["gpu_band"], learning["board_band"]),
+                                "/".join(f"{v:g}" for v in learning["added"]))]
+    wait = learning.get("next_down_s")
+    if wait is None:
+        lines.append("Nothing added here")
+    else:
+        minutes = math.ceil(wait / 60)
+        when = f"{minutes} min" if minutes < 120 else f"{minutes / 60:.0f} h"
+        lines.append(f"Holding above a level that dropped · next step down in {when}" if learning.get("held")
+                     else f"Next step down in {when} of clean audio")
+    edges = learning.get("edges", {})
+    def span(low, key):
+        return low, next((e for e in edges.get(key, []) if e > low), None)
+    others = []
+    for key, cell in sorted(learning["cells"].items(), key=lambda x: [float(v) for v in x[0].split("|")]):
+        if key != learning["cell"] and cell["level"] > 0 and len(others) < 4:
+            gpu, board = (float(v) for v in key.split("|"))
+            # Other situations show their total: per-fan amounts depend on the table row.
+            others.append("%s +%g pts" % (situation(span(gpu, "gpu_w"), span(board, "board_c")), cell["level"]))
+    return "\n".join(lines + ["   ".join(others[i:i + 2]) for i in range(0, len(others), 2)])
 
 
 # ---- sensor scan on a worker thread -------------------------------------------------------------
@@ -271,7 +310,7 @@ class AutoTab(QWidget):
         # Values never wrap: a wrapped label in a two-column layout can be given one line's height
         # and get clipped. Multi-line values carry their own line breaks instead.
         rows = (("heat_w", "Heat input · smoothed"), ("smoothed_gpu_w", "GPU · smoothed"),
-                ("usb", "USB audio"), ("margin", "GPU-bin margins"))
+                ("usb", "USB audio"), ("margin", "Learned airflow"))
         for i, (k, title) in enumerate(rows):
             value = self.usb if k == "usb" else self.margin if k == "margin" else QLabel()
             value.setTextFormat(Qt.PlainText)
@@ -498,9 +537,7 @@ class AutoTab(QWidget):
                    for d in usb.get("devices", [])]
         audio = "Audio active" if usb.get("audio_active") else "Idle"
         self.usb.setText((usb.get("error") or "\n".join([audio, *devices])) if s else "—")
-        margins = sorted(s["margins"].items(), key=lambda x: float(x[0])) if s else []
-        pairs = [f"≥{w} W +{v:g} pp" for w, v in margins]
-        self.margin.setText("\n".join("   ".join(pairs[i:i + 2]) for i in range(0, len(pairs), 2)) or "—")
+        self.margin.setText(learned_text(s) if s else "—")
         events = "\n".join(f"{e['t'][11:19]} UTC   {e['message']}" for e in reversed(s["events"])) if s else ""
         if self.events.toPlainText() != events:
             self.events.setPlainText(events)
