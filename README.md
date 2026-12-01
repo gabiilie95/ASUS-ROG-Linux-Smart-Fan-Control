@@ -296,7 +296,8 @@ Click counting in recordings (mono 16-bit 48 kHz WAV, high-passed at 17.5 kHz fi
 `rog-fand` samples the G814JZ every two seconds. Smoothed GPU watts select minimum
 CPU/GPU/middle fan levels. Each point keeps the higher of the calibrated balanced PWM
 and the requested floor. Two consecutive USB drop samples, or one large burst (200 or more
-skipped packets in a sample), trigger a boost and raise the margin for that power range. Status reports missing sensors. The conservative floor of at least 60/60/80 applies only when
+skipped packets in a sample), trigger a boost and raise the learned airflow for that situation
+(see [How auto mode learns](#how-auto-mode-learns)). Status reports missing sensors. The conservative floor of at least 60/60/80 applies only when
 GPU power, a temperature or a fan speed has been missing for three consecutive samples (6 s);
 a single gap holds the last GPU reading. CPU power (RAPL) and usbmon are reported when missing
 but never force the fallback, because they only feed the heat display and the feedback.
@@ -329,8 +330,7 @@ quicker, and slow only while the board is still heat-soaked.
   of 5 points every 20 s (`hot_down_step_s`), so the chipset area cools before airflow drops.
 - **Your mode changes** (leaving Max or a preset) skip the hold. A load dip, such as a loading
   screen, does not.
-- **GPU power smoothing on the way down:** 30 s (`fall_s`, was 60 s). Learned margins relax
-  2.5 points per 15 clean minutes (`clean_s`, was 30).
+- **GPU power smoothing on the way down:** 30 s (`fall_s`, was 60 s).
 
 Simulated with the controller code (`Policy`) and the real logs:
 
@@ -350,8 +350,64 @@ gentle. The fans are speed-controlled brushless fans, and the EC limits their ac
 Varying speed this slowly does not wear them; constant full speed and start/stop cycling would.
 
 An existing `/etc/rog-fand/config.json` was written as a full copy of the old example. Timing
-values equal to the old defaults (`fall_s` 60, `hold_s` 60, `down_step_s` 20, `clean_s` 1800) are
-therefore treated as unset and pick up the new defaults. Any other value you set is kept.
+values equal to the old defaults (`fall_s` 60, `hold_s` 60, `down_step_s` 20, `clean_s` 1800 or
+900) are therefore treated as unset and pick up the new defaults. Any other value you set is kept.
+
+### How auto mode learns
+
+Until 0.8 a drop boost added 5 points per fan to that GPU-power row, at most 20, and gave them back
+at 2.5 points per 15 clean minutes. With a table that asks for nothing at desktop load, the fans were
+back at zero a few hours later and the crackle returned. Since 0.9 auto mode remembers how much
+airflow each situation needs.
+- **Situation (cell):** a GPU-power band and a board-temperature band. The edges are 25, 50, 110
+  and 140 W (`learn_gpu_bands_w`) and 55, 65 and 75 °C (`learn_board_bands_c`), so there are at most
+  20 cells, named by their lower edges: `0|0` is under 25 W and under 55 °C. A band is left
+  downwards only 5 W or 3 °C below its edge. Cells do not depend on the table rows, so a new
+  auto-tune table keeps what was learned.
+- **Level:** the airflow a cell adds to the table's floors, in points over the three fans together.
+  The table stays the minimum. Each 5-point step goes to the fan where it adds the least noise
+  (`noise_weights`, the middle fan counts double): a level of 30 on 0/0/0 is 10/10/10, and on
+  35/40/70 the CPU and GPU fans rise to 85 before the middle fan moves. `learn_cap` limits each fan.
+- **Up:** a drop boost raises the cell's level by 30 (`learn_up_step`), or by 60 when the cell's
+  last boost was under ten minutes ago, and records the old level as one that dropped. The
+  sample that sees the drops still gets +10/+10/+20 at once.
+- **Down:** after one hour (`clean_s`) of clean streaming in that cell, the level falls by 15
+  (`learn_down_step`). It stops one step above the highest level that dropped.
+- **Clean time** counts only while audio streams without drops in auto mode, with all sensors
+  present and the fans at that cell's own level. Leftover airflow from a boost, a preset or a hotter
+  cell does not count. The time is kept per cell, across other cells and restarts. Nothing decays
+  while a situation does not occur.
+- **Probe:** after 8 hours (`learn_probe_s`) of clean streaming at that stop, the level tries one
+  step lower. If drops return, it goes back up and the next probe waits twice as long (16 h, 32 h, ...;
+  the wait stops doubling at 64 times).
+- **Table change:** each cell is converted so that every fan keeps at least its learned floor.
+- **Full airflow:** a drop with a cell already at its cap means more air is not the cure, so the
+  cell forgets which level dropped and steps down hourly again once the drops stop, instead of
+  holding the fans at the cap until a probe. Three such boosts in a row log "drops persist at full
+  airflow; probably not cooling" once.
+- Presets, Off, the sensor fallback and the ramp timing work as before. Learned levels apply in
+  auto mode whether or not audio is playing.
+
+The memory is `/var/lib/rog-fand/state.json`. Margins from an older version are converted on the
+first start. An unreadable file is moved to `state.json.bad` and the service starts fresh.
+
+Each boost writes one line to the journal with the conditions at that moment
+(`journalctl -u rog-fand | grep "drop conditions"`):
+
+```
+drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=-
+```
+
+- `in_cell_s`: time in this cell. `drops`: skipped packets in the sample. `rpm`, `floors` and
+  `target` are cpu/gpu/mid; `floors` are those in force when the drops happened, `target` the cell's
+  new floors.
+- `level` is before and after, `bad` the highest level that dropped. `-` is a missing reading.
+- Level changes appear as events, for example `learned 0|0: level 120 -> 105 (clean 60 min)`.
+
+Tip: set `log_csv` to true to keep per-minute samples. `--replay` accepts one such file or the
+whole directory and replays the learning on it, ending with a `{"learned": ...}` line. The files
+are readable by root only. Replay assumes auto mode and counts stream warm-up skips as drops,
+because the CSV does not separate them.
 
 **Profiles.** The service protects the platform profiles listed in `profiles` in
 `/etc/rog-fand/config.json`. By default that is all three: Performance, Balanced and Quiet. It used to
@@ -372,7 +428,8 @@ python3 -B -m unittest discover -s service
 ```
 
 Dry run prints read-only live status to stdout. Replay uses the recorded GPU watts and timestamps.
-The historical logs contain internal audio stalls. USB feedback uses live usbmon packet counts.
+The historical logs contain internal audio stalls and no USB feedback; the service's own CSVs
+(`log_csv`) also replay drops and learning.
 
 For live control, run `sudo service/install.sh install` from a trusted checkout. This installs the
 root service and the **ROG Settings Panel** application launcher. Open the panel as your desktop
@@ -385,7 +442,7 @@ The root-owned `/etc/rog-fand/config.json` holds the base, table and timing. An 
 Set `log_csv` to true for per-minute sample files in `/var/log/rog-fand/`.
 
 `service/install.sh status` shows unit status. `sudo service/install.sh undo` stops the service,
-restores its base, and removes the installation, learned margins and sample logs. If a profile
+restores its base, and removes the installation, learned airflow (`state.json`, `state.json.bad`) and sample logs. If a profile
 switch interrupts restoration, the receipt stays in `/var/lib/rog-fand/` (`restore.json` for
 Performance, `restore-<profile>.json` for the others). A profile's curves can only be written while it
 is active, so return to the profile that `--restore` or undo names, and the next service run (or a
@@ -492,7 +549,9 @@ The native panel opens on the **Overview**:
   installation).
 - **Fans:** each fan's live speed (from the fan sensors, so it shows without the service too, as rpm
   and percent of that fan's full speed) beside its requested floor.
-- **Audio and heat input:** smoothed heat input, USB drops per device and the learned margins.
+- **Audio and heat input:** smoothed heat input, USB drops per device and **Learned airflow**: the
+  current situation with the points it adds per fan (`Now: <25 W · <55 °C  +10/10/10`), when the
+  next step down is due, and up to four other situations with airflow added.
 - **Sensors:** CPU, GPU, board and power cards. Each value has a five-minute sparkline and a
   **Warm** or **Hot** badge from that sensor's own limits. The board card shows SEN3 (with the
   firmware's 75 C hot and 80 C critical trip points), both memory modules, the Ethernet chip, the

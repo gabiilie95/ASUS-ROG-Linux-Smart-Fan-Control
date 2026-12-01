@@ -50,38 +50,64 @@ class PolicyTest(unittest.TestCase):
         self.assertGreater(p.gpu, 74)
         self.assertIsNone(p.heat)
 
-    def test_consecutive_boost_and_margin_cap(self):
+    def test_consecutive_boost_raises_the_cell_level_to_the_cap(self):
         p = fand.Policy(CFG)
         def bad(t):
-            return p.step(t, 80, 10, active=True, traffic=True, drops=5)
+            return p.step(t, 80, 10, active=True, traffic=True, drops=5, board=60)
         self.assertIsNone(bad(0)[1])
-        p.step(2, 80, 10, active=False, drops=10)
+        p.step(2, 80, 10, active=False, drops=10, board=60)
         self.assertIsNone(bad(4)[1])
         floors, event = bad(6)
-        self.assertIsNotNone(event)
-        self.assertEqual(floors, (45, 50, 90))
-        self.assertEqual(p.margins, {"0": 0, "50": 5, "110": 0, "140": 0})
-        for t in range(8, 50, 2):
+        self.assertEqual(event, "USB drop boost")
+        self.assertEqual(floors, (45, 50, 90), "the boosting sample gets +10/+10/+20 on the old baseline")
+        cell = p.memory.cells["50|55"]
+        self.assertEqual((cell["level"], cell["bad"], cell["drops"]), (30, 0, 1))
+        self.assertEqual(list(p.memory.cells), ["50|55"])
+        self.assertEqual(p.margins, {"0": 0, "50": 10, "110": 0, "140": 0})
+        self.assertEqual(bad(8)[0], (55, 50, 90), "then the learned level, spread by noise")
+        bad(10)
+        self.assertEqual((cell["level"], cell["bad"]), (90, 30), "a repeat within ten minutes doubles the step")
+        for t in range(12, 50, 2):
             floors, _ = bad(t)
-        self.assertEqual(p.margins["50"], 20)
-        self.assertEqual(floors, (65, 70, 100))
+        self.assertEqual(cell["level"], 155, "35/40/70 saturates 155 points up")
+        self.assertIsNone(cell["bad"], "drops at full airflow leave no level known to be safe")
+        self.assertEqual(floors, (100, 100, 100))
+        full = [n for n in p.memory.notes if "drops persist at full airflow" in n]
+        self.assertEqual(len(full), 1, "logged once")
+        self.assertEqual(p.memory.wait(cell), CFG["clean_s"], "so it steps down after a clean hour, not a probe")
 
-    def test_decay_requires_clean_active_time_in_same_bin(self):
-        p = fand.Policy(LEGACY, {"50": 5, "140": 10})
-        def clean(t):
-            p.step(t, 80, 10, active=True, traffic=True)
-        clean(0)
-        clean(1799)
-        self.assertEqual(p.margins["50"], 5)
-        clean(1800)
-        self.assertEqual(p.margins["50"], 2.5)
-        p.step(1802, 80, 10, active=True, traffic=False)
-        clean(3600)
-        self.assertEqual(p.margins["50"], 2.5)
-        clean(5400)
-        clean(7200)
-        self.assertEqual(p.margins["50"], 0)
-        self.assertEqual(p.margins["140"], 10)
+    def test_step_down_requires_clean_active_time_in_the_same_cell(self):
+        memory = fand.Memory(CFG)
+        memory.cells.update({"50|55": dict(memory.BLANK, level=30), "140|75": dict(memory.BLANK, level=60)})
+        p = fand.Policy(CFG, memory)
+        cell = memory.cells["50|55"]
+        def clean(start, end, **changes):
+            for t in range(start, end, 2):
+                p.step(t, 80, 10, **dict(dict(active=True, traffic=True, board=60), **changes))
+        clean(0, 3600)
+        self.assertEqual((cell["level"], cell["clean_s"]), (30, 3598))
+        clean(3600, 3700)
+        self.assertEqual(cell["level"], 15)
+        self.assertIn("learned 50|55: level 30 -> 15 (clean 60 min)", memory.notes)
+        counted = cell["clean_s"]
+        self.assertTrue(0 < counted < 80, "nothing counts until the floors have come down to the new level")
+        # None of these is clean streaming at this cell's own airflow.
+        t = 3700
+        for changes in (dict(traffic=False), dict(active=False), dict(degraded=True), dict(board=None),
+                        dict(mode="preset:light"), dict(drops=1, active=False), dict(controlled=False)):
+            with self.subTest(changes=changes):
+                clean(t, t + 2, **changes)
+                counted = cell["clean_s"]
+                clean(t + 2, t + 100, **changes)
+                self.assertEqual(cell["clean_s"], counted)
+                t += 500
+                clean(t - 400, t)
+                self.assertGreater(cell["clean_s"], counted + 200, "and it resumes afterwards")
+        self.assertEqual(cell["level"], 15)
+        clean(t, t + 3600)
+        self.assertEqual(cell["level"], 0)
+        self.assertEqual(memory.cells["140|75"]["level"], 60, "other cells keep their level and time")
+        self.assertEqual(memory.cells["140|75"]["clean_s"], 0)
 
     def test_ramp_per_fan(self):
         ramp = fand.Ramp()
@@ -193,10 +219,31 @@ class FasterResponseTest(unittest.TestCase):
         installed = dict(fall_s=60, hold_s=60, down_step_s=20, clean_s=1800, rise_s=6)
         self.assertEqual(fand.migrate_timing(installed), dict(rise_s=6))
         self.assertEqual(fand.migrate_timing(dict(hold_s=45, clean_s=1800)), dict(hold_s=45))
+        self.assertEqual(fand.migrate_timing(dict(clean_s=900, fall_s=900)), dict(fall_s=900))
+        self.assertEqual(fand.migrate_timing(dict(clean_s=1200, profiles=["quiet"])),
+                         dict(clean_s=1200, profiles=["quiet"]))
         with tempfile.TemporaryDirectory() as tmp, patch.object(fand, "ETC", Path(tmp)):
-            (Path(tmp) / "config.json").write_text(json.dumps(dict(hold_s=60, down_step_s=12)))
+            # A full copy of the 0.8 example: no learn_* keys, clean_s at its old default.
+            old = {k: v for k, v in DEFAULTS.items() if not k.startswith("learn_")}
+            (Path(tmp) / "config.json").write_text(json.dumps(dict(old, hold_s=60, down_step_s=12, clean_s=900)))
             cfg = fand.config(installed=True)
         self.assertEqual((cfg["hold_s"], cfg["down_step_s"]), (DEFAULTS["hold_s"], 12))
+        self.assertEqual((cfg["clean_s"], cfg["learn_up_step"]), (3600, 30))
+
+    def test_learning_config_is_validated(self):
+        for changes in (dict(learn_gpu_bands_w=[50, 25]), dict(learn_gpu_bands_w=[25, 25]),
+                        dict(learn_gpu_bands_w=list(range(1, 10))), dict(learn_gpu_bands_w="25"),
+                        dict(learn_board_bands_c=[10]), dict(learn_up_step=32), dict(learn_up_step=0),
+                        dict(learn_down_step=2.5), dict(learn_probe_s=5), dict(learn_cap=[100, 100]),
+                        dict(learn_cap=[100, 100, 101])):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(fand, "ETC", Path(tmp)), self.assertRaises(ValueError):
+                (Path(tmp) / "config.json").write_text(json.dumps(changes))
+                fand.config(installed=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fand, "ETC", Path(tmp)):
+            (Path(tmp) / "config.json").write_text(json.dumps(dict(learn_gpu_bands_w=[], learn_cap=[90, 90, 80])))
+            cfg = fand.config(installed=True)
+        self.assertEqual(fand.Memory(cfg).keys(), {"0|0", "0|55", "0|65", "0|75"})
 
 
 class CurveTest(unittest.TestCase):
@@ -400,30 +447,77 @@ class LifecycleTest(unittest.TestCase):
         self.command.side_effect = None
         self.assertTrue(self.actuator.restore())
 
-    def test_live_loop_restores_on_error_and_persists_margin(self):
-        # Simulate three samples, then a failed sensor read. All paths and hardware are fakes.
-        sample = dict(cpu_w=20, gpu_w=70, gpu_c=60, cpu_c=55, board_c=70, profile="performance")
-        usb = dict(audio_active=True, devices=[dict(skipped=2)], error=None)
+    def live_loop(self, samples, usb):
+        """Run the service loop over fake samples until the sensor fails. Nothing real is touched."""
         with contextlib.ExitStack() as stack:
             sensor = stack.enter_context(patch.object(fand, "Sensors")).return_value
-            sensor.sample.side_effect = [sample, sample, sample, RuntimeError("sensor error")]
+            sensor.sample.side_effect = [*samples, RuntimeError("sensor error")]
             monitor = stack.enter_context(patch.object(fand, "UsbMonitor")).return_value
             monitor.snapshot.return_value = usb
             stack.enter_context(patch.object(fand, "config", return_value=CFG))
             stack.enter_context(patch.object(fand.signal, "signal"))
             stack.enter_context(patch.object(threading.Event, "wait", return_value=False))
-            with self.assertRaisesRegex(RuntimeError, "sensor error"):
+            with self.assertRaisesRegex(RuntimeError, "sensor error"), self.assertLogs(level="INFO") as logs:
                 fand.run_service(False, None)
+        return logs.output
+
+    def test_live_loop_restores_on_error_and_persists_learning(self):
+        # Simulate three samples, then a failed sensor read. All paths and hardware are fakes.
+        sample = dict(cpu_w=20, gpu_w=70, gpu_c=60, cpu_c=55, board_c=70, profile="performance",
+                      cpu_rpm=3000, gpu_rpm=3100, mid_rpm=4000)
+        usb = dict(audio_active=True, devices=[dict(skipped=2)], error=None)
+        logs = self.live_loop([sample] * 3, usb)
         state = fand.read_json(self.path / "state.json")
-        self.assertEqual(fand.Policy(CFG, state["margins"]).margins["50"], 5)
-        status = self.path / "status.json"
-        self.assertEqual(status.stat().st_mode & 0o777, 0o644)
-        self.assertEqual(fand.read_json(status)["floors"]["mid"], 90)
-        self.assertEqual(set(fand.read_json(status)["board_temps"]), set(sensors.BOARD_TEMPS))
-        self.assertEqual(fand.read_json(status)["table"], CFG["table"])
+        self.assertEqual((state["version"], state["table"]), (2, CFG["table"]))
+        self.assertEqual(list(state["cells"]), ["50|65"])
+        self.assertEqual(fand.Memory.load(state, CFG).cells["50|65"]["level"], 30)
+        status = fand.read_json(self.path / "status.json")
+        self.assertEqual((self.path / "status.json").stat().st_mode & 0o777, 0o644)
+        self.assertEqual(status["floors"]["mid"], 90)
+        self.assertEqual(set(status["board_temps"]), set(sensors.BOARD_TEMPS))
+        self.assertEqual(status["table"], CFG["table"])
+        learning = status["learning"]
+        self.assertEqual((learning["cell"], learning["gpu_band"], learning["board_band"]), ("50|65", [50, 110], [65, 75]))
+        self.assertEqual((learning["level"], learning["bad"], learning["added"]), (30, 0, [20, 10, 0]))
+        self.assertEqual((learning["held"], learning["next_down_s"]), (False, 3600))
+        self.assertEqual(learning["cells"], state["cells"])
+        self.assertEqual(status["margins"], {"0": 0, "50": 10, "110": 0, "140": 0}, "kept for older panels")
+        messages = [e["message"] for e in status["events"]]
+        self.assertIn("USB drop boost", messages, "the tray matches this text exactly")
+        self.assertIn("learned 50|65: level 0 -> 30 (drops)", messages)
+        self.assertFalse(any("margins" in m for m in messages))
+        report = [line for line in logs if "drop conditions: " in line]
+        self.assertEqual(len(report), 1)
+        self.assertIn("cell=50|65 in_cell_s=0 drops=2 gpu_w=70 smoothed_gpu_w=70 cpu_w=20 board_c=70 "
+                      "cpu_c=55 gpu_c=60 rpm=3000/3100/4000 floors=35/40/70 level=0->30 bad=0 "
+                      "target=55/50/70 profile=performance dimm_a_c=", report[0])
         self.assertFalse(self.actuator.receipt.exists())
         self.assertEqual(self.command.call_args_list[-4].args[0][-1],
                          ",".join(f"{t}c:{p}" for t,p in BASE["cpu"]))
+
+    def test_unreadable_state_is_set_aside_and_the_service_starts(self):
+        sample = dict(cpu_w=20, gpu_w=70, gpu_c=60, cpu_c=55, board_c=70, profile="performance")
+        usb = dict(audio_active=False, devices=[], error=None)
+        for text in ("{", "[1, 2]", '{"version": 99, "cells": {}}', "\x00\xff"):
+            with self.subTest(text=text):
+                (self.path / "state.json.bad").unlink(missing_ok=True)
+                (self.path / "state.json").write_bytes(text.encode("latin-1"))
+                self.live_loop([sample], usb)
+                self.assertEqual((self.path / "state.json.bad").read_bytes(), text.encode("latin-1"))
+                self.assertFalse((self.path / "state.json").exists(), "nothing learned, nothing written")
+                messages = [e["message"] for e in fand.read_json(self.path / "status.json")["events"]]
+                self.assertIn("learned state unreadable; starting fresh", messages)
+
+    def test_old_margins_state_is_migrated_and_rewritten(self):
+        fand.atomic_write(self.path / "state.json", json.dumps({"margins": {"0": 0, "50": 7.5, "110": 0, "140": 0}}))
+        sample = dict(cpu_w=20, gpu_w=70, gpu_c=60, cpu_c=55, board_c=70, profile="performance")
+        self.live_loop([sample], dict(audio_active=False, devices=[], error=None))
+        state = fand.read_json(self.path / "state.json")
+        self.assertEqual(state["version"], 2)
+        self.assertEqual({k: c["level"] for k, c in state["cells"].items()},
+                         dict.fromkeys(("50|0", "50|55", "50|65", "50|75"), 25))
+        self.assertFalse((self.path / "state.json.bad").exists())
+        self.assertEqual(fand.read_json(self.path / "status.json")["floors"], dict(cpu=50, gpu=50, mid=70))
 
     def test_mode_restart_preserves_off_for_configured_owner(self):
         import pwd
@@ -765,6 +859,305 @@ class ReplayTest(unittest.TestCase):
             rows = list(fand.replay(path, CFG))
             self.assertEqual(tuple(rows[0]["floors"].values()), (35,40,70))
             self.assertEqual(tuple(rows[1]["floors"].values()), (60,60,80))
+
+
+    def test_service_csv_replays_learning(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fand, "LOG", Path(tmp)):
+            log = fand.SampleCsv()
+            values = dict(cpu_w=20.5, gpu_w=18.0, gpu_c=48, cpu_c=60.0, board_c=50.0, profile="performance",
+                          cpu_rpm=2100, gpu_rpm=2300, mid_rpm=2000)
+            for i in range(60):
+                # Skips in samples 20 and 21 only; one sample has no GPU reading.
+                usb = dict(audio_active=i >= 10, devices=[dict(skipped=7 if i in (20, 21) else 0)])
+                log.add(f"2026-11-25T12:{i // 30:02}:{i % 30 * 2:02}.000+00:00",
+                        dict(values, gpu_w=None if i == 40 else 18.0), (0, 0, 0), usb)
+            self.assertEqual(len(list(Path(tmp).glob("*.csv"))), 2)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), patch.object(fand, "Sensors") as hardware:
+                self.assertEqual(fand.main(["--replay", tmp]), 0)
+            hardware.assert_not_called()
+            one = list(fand.replay(sorted(Path(tmp).glob("*.csv"))[0], CFG))
+        *rows, last = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual((len(rows), len(one)), (60, 30))
+        boosts = [r for r in rows if r["event"]]
+        self.assertEqual(len(boosts), 1)
+        self.assertEqual(boosts[0], dict(t="12:00:42", gpu_w=18.0, smoothed_gpu_w=18.0, drops=7, cell="0|0", level=30,
+                                         floors=dict(cpu=10, gpu=10, mid=20),
+                                         event="USB drop boost; learned 0|0: level 0 -> 30 (drops)"))
+        self.assertGreater(rows[40]["floors"]["mid"], rows[39]["floors"]["mid"] + 20,
+                           "a missing GPU reading heads for the fallback")
+        self.assertEqual(rows[-1]["cell"], "0|0")
+        self.assertEqual(set(last), {"learned"})
+        cell = last["learned"]["cells"]["0|0"]
+        self.assertEqual((cell["level"], cell["bad"], cell["drops"]), (30, 0, 1))
+
+
+def cell_of(memory, key="0|0"):
+    c = memory.cells[key]
+    return c["level"], c["bad"]
+
+
+class LearningTest(unittest.TestCase):
+    """Auto mode's memory: situations (cells), an airflow level per cell, and how it rises and falls."""
+    W, CAP = DEFAULTS["noise_weights"], DEFAULTS["learn_cap"]
+    ONE_ROW = dict(DEFAULTS, table=[{"min_gpu_w": 0, "floors": [0, 0, 0]}])
+
+    def test_spread_hand_computed_mixes(self):
+        # Weights 1/1/2, noise ~ speed^5. From 0/0/0 the three rise together at first...
+        self.assertEqual(fand.spread((0, 0, 0), 30, self.W, self.CAP), (10, 10, 10))
+        self.assertEqual(fand.spread((0, 0, 0), 15, self.W, self.CAP), (5, 5, 5))
+        # ...then the middle fan trails at about 2^(-1/4) = 0.84 of the others.
+        self.assertEqual(fand.spread((0, 0, 0), 150, self.W, self.CAP), (55, 50, 45))
+        self.assertEqual(fand.spread((0, 0, 0), 200, self.W, self.CAP), (70, 70, 60))
+        # From 35/40/70 the CPU and GPU fans fill to 85 before the middle fan moves.
+        self.assertEqual(fand.spread((35, 40, 70), 30, self.W, self.CAP), (55, 50, 70))
+        self.assertEqual(fand.spread((35, 40, 70), 95, self.W, self.CAP), (85, 85, 70))
+        self.assertEqual(fand.spread((35, 40, 70), 100, self.W, self.CAP), (85, 85, 75))
+
+    def test_spread_never_below_the_row_capped_and_monotone(self):
+        for row in ((0, 0, 0), (35, 40, 70), (60, 60, 75), (80, 80, 80), (20, 30, 45), (33, 41, 99)):
+            for cap in ((100, 100, 100), (90, 90, 80), (50, 50, 50)):
+                previous = fand.spread(row, 0, self.W, cap)
+                self.assertEqual(previous, row)
+                top = fand.cap_level(row, cap)
+                for level in range(5, 320, 5):
+                    floors = fand.spread(row, level, self.W, cap)
+                    with self.subTest(row=row, cap=cap, level=level):
+                        self.assertTrue(all(a >= b for a, b in zip(floors, previous)), "monotone")
+                        self.assertTrue(all(f <= max(c, r) for f, c, r in zip(floors, cap, row)), "capped")
+                        self.assertEqual(sum(floors) - sum(row), min(level, top))
+                    previous = floors
+        self.assertEqual(fand.cap_level((35, 40, 70), self.CAP), 155)
+        self.assertEqual(fand.spread((0, 0, 0), 300, self.W, (100, 100, 60)), (100, 100, 60))
+
+    def test_band_hysteresis(self):
+        board = DEFAULTS["learn_board_bands_c"]
+        seen, current = [], None
+        for temp in (50, 54.9, 55, 53, 52.1, 52, 54, 66, 80, 73, 72, 61.9, 40):
+            current = fand.band(temp, board, current, 3)
+            seen.append(current)
+        self.assertEqual(seen, [0, 0, 55, 55, 55, 0, 0, 65, 75, 75, 65, 55, 0])
+        gpu = DEFAULTS["learn_gpu_bands_w"]
+        self.assertEqual([fand.band(w, gpu, c, 5) for w, c in ((24.9, 0), (25, 0), (21, 25), (20, 25),
+                                                               (150, 0), (136, 140), (100, 140))],
+                         [0, 25, 25, 0, 140, 140, 50])
+        self.assertEqual(fand.band(500, [], None, 5), 0)
+        p = fand.Policy(CFG)
+        for t, (watts, temp) in enumerate([(15, 50), (15, 56), (15, 53), (15, None), (15, 51), (80, 51)]):
+            p.step(t * 100, watts, 10, board=temp)
+        self.assertEqual(p.cell, "50|0", "the cell follows the smoothed GPU power")
+        self.assertEqual(p.learning(600)["gpu_band"], [50, 110])
+        self.assertEqual(p.learning(600)["board_band"], [0, 55])
+
+    def run_clean(self, p, start, seconds, **changes):
+        for t in range(start, start + seconds, 2):
+            _, event = p.step(t, 15, 20, **dict(dict(active=True, traffic=True, board=50), **changes))
+        return start + seconds, event
+
+    def test_leftover_airflow_is_not_clean_time(self):
+        memory = fand.Memory(DEFAULTS)
+        memory.cells["0|0"] = dict(memory.BLANK, level=30)
+        p = fand.Policy(DEFAULTS, memory)
+        t, _ = self.run_clean(p, 0, 20, mode="preset:max")
+        self.assertEqual(p.ramp.floors, (100, 100, 100))
+        t, _ = self.run_clean(p, t, 20)
+        self.assertGreater(min(p.ramp.floors), 15)
+        self.assertEqual(memory.cells["0|0"]["clean_s"], 0, "still far above this cell's 10/10/10")
+        t, _ = self.run_clean(p, t, 200)
+        self.assertEqual(p.ramp.floors, (10, 10, 10))
+        self.assertTrue(100 < memory.cells["0|0"]["clean_s"] < 200)
+        # A stall in the sampling loop is not an hour of clean audio either.
+        before = memory.cells["0|0"]["clean_s"]
+        p.step(t + 5000, 15, 20, active=True, traffic=True, board=50)
+        self.assertEqual(memory.cells["0|0"]["clean_s"], before + 10)
+
+    def test_floor_above_bad_then_probe_with_backoff(self):
+        cfg = dict(CFG, clean_s=100, learn_probe_s=1000)
+        memory = fand.Memory(cfg)
+        memory.cells["0|0"] = dict(memory.BLANK, level=60, bad=15)
+        p = fand.Policy(cfg, memory)
+        t, _ = self.run_clean(p, 0, 110)
+        self.assertEqual(cell_of(memory), (45, 15))
+        t, _ = self.run_clean(p, t, 110)
+        self.assertEqual(cell_of(memory), (30, 15))
+        self.assertTrue(p.learning(t)["held"])
+        t, _ = self.run_clean(p, t, 900)
+        self.assertEqual(cell_of(memory), (30, 15), "never within one step of a level that dropped")
+        self.assertTrue(0 < p.learning(t)["next_down_s"] <= 100)
+        t, _ = self.run_clean(p, t, 110)
+        self.assertEqual(cell_of(memory), (15, 0), "after learn_probe_s it tries one step lower")
+        self.assertIn("learned 0|0: level 30 -> 15 (probe after 0 h clean)", memory.notes)
+        # The probe fails: back above it, and the next probe waits twice as long.
+        t, event = self.run_clean(p, t, 4, drops=3)
+        self.assertEqual(event, "USB drop boost")
+        self.assertEqual(cell_of(memory), (45, 15))
+        self.assertEqual(memory.cells["0|0"]["probe_n"], 1)
+        t, _ = self.run_clean(p, t, 200)
+        self.assertEqual(cell_of(memory), (30, 15))
+        t, _ = self.run_clean(p, t, 1500)
+        self.assertEqual(cell_of(memory), (30, 15))
+        t, _ = self.run_clean(p, t, 600)
+        self.assertEqual(cell_of(memory), (15, 0))
+        # This one holds: later probes clear `bad` and the level returns to zero.
+        t, _ = self.run_clean(p, t, 2100)
+        self.assertEqual(cell_of(memory), (0, None))
+        self.assertEqual(p.ramp.floors, (0, 0, 0))
+        before = dict(memory.cells["0|0"])
+        self.run_clean(p, t, 5000)
+        self.assertEqual(memory.cells["0|0"], before, "nothing left to count down")
+        self.assertEqual(fand.Memory(dict(cfg, learn_probe_s=1)).wait(dict(memory.BLANK, bad=0, probe_n=40)), 64,
+                         "the back-off stops doubling at 2^6")
+
+    def test_first_boost_step_and_slow_repeat(self):
+        p = fand.Policy(CFG)
+        t, event = self.run_clean(p, 0, 4, drops=3)
+        self.assertEqual((event, cell_of(p.memory)), ("USB drop boost", (30, 0)))
+        t, event = self.run_clean(p, 700, 4, drops=3)
+        self.assertEqual(cell_of(p.memory), (60, 30), "over ten minutes later: a single step")
+        self.assertIsNotNone(p.memory.cells["0|0"]["last_drop"])
+        # Without the board reading the boost still happens, but nothing is learned.
+        p = fand.Policy(CFG)
+        t, event = self.run_clean(p, 0, 4, drops=3, board=None)
+        self.assertEqual((event, p.ramp.floors, p.memory.cells), ("USB drop boost", (10, 10, 20), {}))
+        self.assertEqual(p.last_boost["level"], (0, 0))
+
+    def test_memory_load_tolerates_anything(self):
+        table = DEFAULTS["table"]
+        good = dict(level=45, bad=15, clean_s=1260.4, probe_n=1, drops=4, last_drop="2026-11-25T20:00:00+00:00")
+        raw = dict(version=2, table=table, cells={
+            "0|0": good, "25|55": dict(level=30), "140|75": dict(level=7), "50|0": dict(level="30"),
+            "50|55": dict(level=30, bad=-5), "50|65": [30], "50|75": dict(level=30, clean_s=float("inf")),
+            "110|0": dict(level=30, extra=1), "110|55": dict(bad=15), "110|65": dict(level=True),
+            "999|0": dict(level=30), "junk": dict(level=30), "0|55": dict(level=305)})
+        memory = fand.Memory.load(json.loads(json.dumps(raw).replace("Infinity", "1e999")), DEFAULTS)
+        self.assertFalse(memory.unreadable)
+        self.assertEqual(set(memory.cells), {"0|0", "25|55", "110|55"})
+        self.assertEqual(memory.cells["0|0"], dict(good, probed=False))
+        self.assertEqual(memory.dump()["cells"]["0|0"]["clean_s"], 1260)
+        self.assertEqual(fand.Memory.load(memory.dump(), DEFAULTS).dump(), memory.dump())
+        self.assertEqual(memory.dump()["table"], table)
+        for junk in (None, [], [1], "x", 5, {}, {"version": 3}, {"version": "2"}, {"version": True},
+                     {"version": 2.0, "cells": {"0|0": good}}):
+            with self.subTest(junk=junk):
+                empty = fand.Memory.load(junk, DEFAULTS)
+                self.assertTrue(empty.unreadable)
+                self.assertEqual(empty.cells, {})
+        for cells in (None, [], "0|0", 5):
+            partial = fand.Memory.load(dict(version=2, table="?", cells=cells), DEFAULTS)
+            self.assertEqual((partial.unreadable, partial.cells), (False, {}))
+
+    def test_memory_migrates_old_margins(self):
+        memory = fand.Memory.load({"margins": {"0": 0, "50": 5, "110": 2.5, "140": 20}}, DEFAULTS)
+        self.assertFalse(memory.unreadable)
+        levels = {k: c["level"] for k, c in memory.cells.items()}
+        self.assertEqual(len(levels), 12)
+        self.assertEqual({levels[f"{g}|{b}"] for b in (0, 55, 65, 75) for g in (50,)}, {15})
+        self.assertEqual((levels["110|0"], levels["140|75"]), (10, 60))
+        self.assertTrue(all(c["bad"] is None for c in memory.cells.values()))
+        self.assertTrue(memory.urgent, "rewritten in the new format at once")
+        # A one-row table: its margin covers every GPU band.
+        one = fand.Memory.load({"margins": {"0": 10}}, self.ONE_ROW)
+        self.assertEqual({c["level"] for c in one.cells.values()}, {30})
+        self.assertEqual(len(one.cells), 20)
+        for margins in (None, [], "x", {"50": "5"}, {"50": 99}, {"50": True}, {"75": 5}, {"0": 0}):
+            with self.subTest(margins=margins):
+                self.assertEqual(fand.Memory.load({"margins": margins}, DEFAULTS).cells, {})
+
+    def test_table_change_rebases_levels_to_the_same_floors(self):
+        old = [{"min_gpu_w": 0, "floors": [0, 0, 0]}, {"min_gpu_w": 50, "floors": [35, 40, 70]}]
+        raw = dict(version=2, table=old, cells={
+            "0|0": dict(level=60, bad=30, clean_s=500), "25|0": dict(level=15),
+            "50|0": dict(level=30, bad=0), "140|0": dict(level=30)})
+        new = [{"min_gpu_w": 0, "floors": [10, 10, 30]}, {"min_gpu_w": 50, "floors": [35, 40, 70]},
+               {"min_gpu_w": 140, "floors": [80, 80, 80]}]
+        cfg = dict(DEFAULTS, table=new)
+        memory = fand.Memory.load(raw, cfg)
+        # 60 over 0/0/0 was 20/20/20: 10/10/30 needs 20 more for that. Its bad 10/10/10 is below the row.
+        self.assertEqual(cell_of(memory), (20, None))
+        self.assertEqual(memory.cells["0|0"]["clean_s"], 0)
+        self.assertEqual(cell_of(memory, "25|0"), (0, None), "5/5/5 is already covered")
+        self.assertEqual(cell_of(memory, "50|0"), (30, 0), "an unchanged row keeps its cell")
+        self.assertEqual(cell_of(memory, "140|0"), (0, None), "55/50/70 is below the new 80/80/80")
+        self.assertTrue(memory.urgent)
+        for key, c in fand.Memory.load(raw, dict(DEFAULTS, table=old)).cells.items():
+            want = fand.spread(fand.row_for(old, float(key.split("|")[0]))["floors"], c["level"], self.W, self.CAP)
+            got = fand.spread(fand.row_for(new, float(key.split("|")[0]))["floors"], memory.cells[key]["level"],
+                              self.W, self.CAP)
+            self.assertTrue(all(a >= b for a, b in zip(got, want)), key)
+        # A lower table keeps the learned floors by raising the level.
+        lower = fand.Memory.load(dict(raw, table=new, cells={"140|0": dict(level=0, bad=None, drops=1)}),
+                                 dict(DEFAULTS, table=old))
+        level = cell_of(lower, "140|0")[0]
+        self.assertEqual(fand.spread((35, 40, 70), level, self.W, self.CAP), (90, 90, 80))
+        self.assertLess(fand.spread((35, 40, 70), level - 5, self.W, self.CAP)[2], 80, "and it is the smallest")
+
+    def test_drop_report_has_every_field(self):
+        p = fand.Policy(CFG)
+        values = dict(cpu_w=31.04, gpu_w=18.23, gpu_c=48, cpu_c=61.0, board_c=53.5, profile="performance",
+                      cpu_rpm=2100, gpu_rpm=2300, mid_rpm=None)
+        for t in (0, 1240, 1242):
+            _, event = p.step(t, values["gpu_w"], values["cpu_w"], active=True, traffic=True,
+                              drops=12 if t else 0, board=values["board_c"])
+        self.assertEqual(event, "USB drop boost")
+        board = dict(dict.fromkeys(sensors.BOARD_TEMPS), dimm_a_c=52.5, ssd1_c=41.9)
+        self.assertEqual(
+            fand.drop_report(values, board, p.last_boost),
+            "drop conditions: cell=0|0 in_cell_s=1242 drops=12 gpu_w=18.2 smoothed_gpu_w=18.2 cpu_w=31 "
+            "board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/- floors=0/0/0 level=0->30 bad=0 "
+            "target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=-")
+        self.assertIn("profile=- ", fand.drop_report({}, {}, p.last_boost) + " ")
+
+    def plant(self, policy, start, seconds, limit=110, gpu=15, board=50, audio_from=0):
+        """A fake chipset: packets drop while the three floors together are under `limit`."""
+        boosts = dropped = 0
+        for t in range(start, start + seconds, 2):
+            active = t >= audio_from
+            drops = 40 if active and sum(policy.ramp.floors) < limit else 0
+            _, event = policy.step(t, gpu, 20, active=active, traffic=active, drops=drops, board=board)
+            boosts += event is not None
+            dropped += bool(drops)
+        return boosts, dropped
+
+    def test_scenario_2026_11_25_desktop_drops_stop_and_stay_stopped(self):
+        # Desktop use, cool board, a table that asks for nothing: the old rules added at most 20 points
+        # per fan and were back at zero after 2.5 clean hours, so the crackle returned every evening.
+        p = fand.Policy(self.ONE_ROW)
+        boosts, dropped = self.plant(p, 0, 600)
+        self.assertTrue(1 <= boosts <= 5, boosts)
+        self.assertLess(dropped, 12)
+        level, bad = cell_of(p.memory)
+        self.assertGreaterEqual(bad, 90)
+        self.assertGreaterEqual(sum(p.ramp.floors), 110)
+        self.assertEqual(self.plant(p, 600, 9000), (0, 0), "2.5 clean hours")
+        level, bad = cell_of(p.memory)
+        self.assertGreaterEqual(bad, 90)
+        self.assertGreaterEqual(level, bad + 15)
+        self.assertLess(level, 150, "it did step down, slowly")
+        # The following day of streaming: it finds the edge once and then only probes it rarely.
+        boosts, dropped = self.plant(p, 9600, 86400)
+        self.assertLessEqual(boosts, 3)
+        self.assertLessEqual(dropped, 6)
+        level, bad = cell_of(p.memory)
+        self.assertEqual((level, bad), (120, 105), "one step above the level that dropped")
+        self.memory = p.memory
+
+    def test_scenario_2026_11_30_restart_keeps_what_was_learned(self):
+        self.test_scenario_2026_11_25_desktop_drops_stop_and_stay_stopped()
+        state = json.loads(json.dumps(self.memory.dump()))
+        # The restarted service also has the full table: the cell keeps its floors.
+        memory = fand.Memory.load(state, DEFAULTS)
+        p = fand.Policy(DEFAULTS, memory)
+        self.assertEqual(self.plant(p, 0, 3600, audio_from=10), (0, 0), "an hour without a drop")
+        self.assertEqual(p.ramp.floors, fand.spread((0, 0, 0), 120, self.W, self.CAP))
+        self.assertEqual(cell_of(memory), (120, 105))
+        self.assertGreater(memory.cells["0|0"]["clean_s"], state["cells"]["0|0"]["clean_s"] + 3500,
+                           "clean time carries over a restart")
+        # A heavy game is another situation: the table's floors, nothing added.
+        heavy = fand.Policy(DEFAULTS, fand.Memory.load(state, DEFAULTS))
+        for t in range(0, 600, 2):
+            floors, _ = heavy.step(t, 150, 40, active=True, traffic=True, board=80)
+        self.assertEqual((heavy.cell, floors), ("140|75", (80, 80, 80)))
+        self.assertEqual(list(heavy.memory.cells), ["0|0"])
 
 
 class ReviewFixesTest(unittest.TestCase):

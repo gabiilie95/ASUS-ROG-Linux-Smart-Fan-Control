@@ -488,12 +488,41 @@ def validate_fand_sample(s):
             raise ValueError("Invalid fan floor")
     metric(s["heat_w"])
     metric(s["smoothed_gpu_w"])
-    for key, value in s["margins"].items():
+    # Services before 0.9 report margins only; later ones keep the field for a release.
+    for key, value in s.get("margins", {}).items():
         if not math.isfinite(float(key)):
             raise ValueError("Invalid GPU power bin")
         metric(value)
         if value is None:
             raise ValueError("Missing GPU-bin margin")
+    learning = s.get("learning")
+    if learning is not None:
+        def points(v, optional=False):
+            metric(v)
+            if (v is None and not optional) or (v is not None and not 0 <= v <= 300):
+                raise ValueError("Invalid learned airflow")
+        points(learning["level"])
+        points(learning.get("bad"), True)
+        if not isinstance(learning["cell"], str) or len(learning["added"]) != 3:
+            raise ValueError("Invalid learned airflow")
+        for v in learning["added"]:
+            points(v)
+        for key in ("clean_s", "next_down_s", "in_cell_s"):
+            metric(learning.get(key))
+        for key in ("gpu_band", "board_band"):
+            low, high = learning[key]
+            metric(low)
+            metric(high)
+            if low is None:
+                raise ValueError("Invalid learned airflow")
+        for values in learning.get("edges", {}).values():
+            for v in values:
+                points(v)
+        for key, cell in learning["cells"].items():
+            if not all(math.isfinite(float(part)) for part in key.split("|")) or key.count("|") != 1:
+                raise ValueError("Invalid learned airflow")
+            points(cell["level"])
+            points(cell.get("bad"), True)
     usb = s["usb"]
     if not isinstance(usb["devices"], list) or not isinstance(s["events"], list):
         raise ValueError("Invalid service history")

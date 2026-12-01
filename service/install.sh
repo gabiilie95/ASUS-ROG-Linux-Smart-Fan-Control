@@ -104,7 +104,7 @@ PY
                      "until the next restart." >&2
             fi
             rm -rf -- "$state/update"
-            rm -f -- "$etc/config.json" "$etc/model.json" "$state/state.json"
+            rm -f -- "$etc/config.json" "$etc/model.json" "$state/state.json" "$state/state.json.bad"
             rm -f -- /var/log/rog-fand/*.csv /run/rog-fand/mode /run/rog-fand/status.json
             rm -f -- /run/rog-fand/control/mode
             if [[ -n $desk_home && -e $desk_home/.config/autostart/rog-panel-qt.desktop ]]; then

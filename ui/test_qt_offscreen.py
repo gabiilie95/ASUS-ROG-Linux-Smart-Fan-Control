@@ -17,6 +17,7 @@ os.environ["XDG_CONFIG_HOME"] = os.path.join(OUT, "config")   # tray settings an
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import rogcore as core  # noqa: E402
+import fan_auto  # noqa: E402
 import fan_tray  # noqa: E402
 import panel_settings  # noqa: E402
 from PySide6.QtCore import Qt, QPoint, QTimer, QSaveFile, QIODevice  # noqa: E402
@@ -93,7 +94,12 @@ def service_tabs(w, q):
              sensors=dict(profile="performance", cpu_rpm=5100, gpu_rpm=5500, mid_rpm=6200,
                           cpu_w=42, gpu_w=146, board_c=78),
              floors=dict(cpu=80, gpu=80, mid=80), heat_w=188, smoothed_gpu_w=145,
-             unavailable=[], margins={"0":0,"50":5,"110":0,"140":0},
+             unavailable=[], margins={"0":0,"50":10,"110":0,"140":20},
+             learning=dict(cell="140|75", gpu_band=[140, None], board_band=[75, None], level=60, bad=45,
+                           added=[20, 20, 20], clean_s=1320, held=True, next_down_s=2280, in_cell_s=900,
+                           edges=dict(gpu_w=[25, 50, 110, 140], board_c=[55, 65, 75]),
+                           cells={"140|75": dict(level=60, bad=45), "50|55": dict(level=30, bad=None),
+                                  "0|0": dict(level=0, bad=None), "25|65": dict(level=15, bad=0)}),
              usb=dict(audio_active=True, devices=[dict(name="USB interface", drops_per_s=1.5)], error=None),
              events=[dict(t=stamp(now), message="USB drop boost")])
     publish(path, json.dumps(s))
@@ -106,7 +112,16 @@ def service_tabs(w, q):
     publish(path, json.dumps(s))
     auto.refresh()
     check(len(auto.service_log) == 101 and auto.bars["mid"].value()==80, "timestamped graph deduplicates samples")
-    check("1.5 drops/s" in auto.usb.text() and "+5 pp" in auto.margin.text(), "USB rates and learned margins")
+    check("1.5 drops/s" in auto.usb.text() and auto.margin.text().splitlines() == [
+              "Now: ≥140 W · ≥75 °C  +20/20/20",
+              "Holding above a level that dropped · next step down in 38 min",
+              "25–50 W · 65–75 °C +15 pts   50–110 W · 55–65 °C +30 pts"], "USB rates and learned airflow")
+    old_service = {k: v for k, v in s.items() if k != "learning"}
+    core.validate_fand_sample(old_service)
+    auto.display("Running", old_service)
+    check(auto.margin.text().splitlines() == ["≥0 W +0 pp   ≥50 W +10 pp", "≥110 W +0 pp   ≥140 W +20 pp"],
+          "a service without the learning field still shows its margins")
+    auto.display("Running", s)
     check("boost" in auto.events.toPlainText() and not auto.apply.isEnabled(), "dry panel reads live events without control")
     auto.display("Running", dict(s, sensors=dict(s["sensors"], profile="quiet")))
     check(auto.detail.text().startswith("Quiet profile") and "Paused" in auto.detail.text()
@@ -451,7 +466,8 @@ def overview_tests(w):
     auto.display("Running", fand_sample(usb=dict(audio_active=True, error=None, devices=[
         dict(name="Volt 2", drops_per_s=0.0), dict(name="Dock", drops_per_s=1.5)])))
     check(auto.usb.text().splitlines() == ["Audio active", "Volt 2 · 0 drops/s", "Dock · 1.5 drops/s"]
-          and not auto.usb.wordWrap() and len(auto.margin.text().splitlines()) == 2,
+          and not auto.usb.wordWrap() and not auto.margin.wordWrap()
+          and auto.margin.text().splitlines() == ["Now: 110–140 W · 65–75 °C  +0/0/0", "Nothing added here"],
           "audio rows carry their own line breaks instead of wrapping")
     with patch.object(core, "fan_service", return_value=("Stopped", None)):
         auto.display("Stopped", None)
@@ -728,6 +744,9 @@ def fand_sample(**changes):
                           cpu_w=40, gpu_w=120, board_c=70),
              floors=dict(cpu=60, gpu=60, mid=75), heat_w=160, smoothed_gpu_w=118, unavailable=[],
              margins={"0": 0, "50": 0, "110": 0, "140": 0},
+             learning=dict(cell="110|65", gpu_band=[110, 140], board_band=[65, 75], level=0, bad=None,
+                           added=[0, 0, 0], clean_s=0, held=False, next_down_s=None, in_cell_s=40,
+                           edges=dict(gpu_w=[25, 50, 110, 140], board_c=[55, 65, 75]), cells={}),
              usb=dict(audio_active=True, error=None,
                       devices=[dict(name="USB interface", packets=16000, skipped=0, warmup_skipped=0,
                                     drops_per_s=0.0)]),
@@ -773,6 +792,27 @@ def tray_model_tests():
         except ValueError:
             ok = True
         check(ok, "status: invalid %s rejected" % next(iter(bad)))
+    learning = fand_sample()["learning"]
+    check(core.validate_fand_sample(fand_sample(margins={"0": 100.0})) is not None
+          and core.validate_fand_sample(fand_sample(learning=dict(
+              learning, level=300, bad=285, cells={"0|0": dict(level=300, bad=285)}))) is not None,
+          "status: margins above 20 and a full learned level accepted")
+    for bad in (dict(level=305), dict(level=None), dict(level=float("nan")), dict(bad=-5), dict(added=[0, 0]),
+                dict(added=[0, 0, 400]), dict(cells={"0|0": dict(level="30")}), dict(cells={"x": dict(level=0)}),
+                dict(gpu_band=[None, 25]), dict(next_down_s="soon"), dict(cell=5)):
+        try:
+            core.validate_fand_sample(fand_sample(learning=dict(learning, **bad)))
+            ok = False
+        except (ValueError, TypeError, KeyError):
+            ok = True
+        check(ok, "status: invalid learning %s rejected" % next(iter(bad)))
+    text = fan_auto.learned_text(fand_sample(learning=dict(
+        learning, level=45, added=[15, 15, 15], held=False, next_down_s=9000,
+        cells={k: dict(level=30) for k in ("110|65", "0|0", "25|0", "50|55", "140|75", "140|65")})))
+    check(text.splitlines() == ["Now: 110–140 W · 65–75 °C  +15/15/15", "Next step down in 2 h of clean audio",
+                                "<25 W · <55 °C +30 pts   25–50 W · <55 °C +30 pts",
+                                "50–110 W · 55–65 °C +30 pts   ≥140 W · 65–75 °C +30 pts"],
+          "learned airflow: at most four other situations, two per line")
     warm = dict(name="USB interface", packets=16000, skipped=10, warmup_skipped=10, drops_per_s=5.0)
     real = dict(name="USB interface", packets=16000, skipped=20, warmup_skipped=10, drops_per_s=10.0)
     check(m.usb_drops(fand_sample(usb=dict(audio_active=True, error=None, devices=[warm]))) == 0
