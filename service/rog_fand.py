@@ -50,14 +50,17 @@ MISSING_LIMIT = 3
 # Timing defaults before 2026-11-17. An installed config.json was generated as a full copy of the
 # example, so values equal to these are treated as unset and pick up the current defaults.
 OLD_TIMING_DEFAULTS = {"fall_s": (60,), "hold_s": (60,), "down_step_s": (20,), "clean_s": (1800, 900)}
-# Learned state file format. Version 1 was {"margins": {table row: points}} without a version.
-STATE_VERSION = 2
+# Learned state file format. Version 1 was {"margins": {table row: points}} without a version;
+# version 2 kept a level and the highest level that dropped per cell, without the tallies.
+STATE_VERSION = 3
 NOISE_EXPONENT = 5      # fan sound power grows roughly with speed^5; same value as tools/autotune.py
 BOOST = (10, 10, 20)    # temporary extra for the sample that sees the drops, middle-heavy
 GPU_BAND_HYST_W = 5
 BOARD_BAND_HYST_C = 3
 REPEAT_BOOST_S = 600    # a second boost in the same situation this soon doubles the step up
 MAX_LEVEL = 300         # three fans at 100
+PRIOR_DROPS = 0.5       # every level starts as if it had seen half a drop in learn_prior_h hours
+MAX_TALLY = 12          # levels with evidence kept per cell
 
 
 def atomic_write(path, text, mode=0o600, owner=None):
@@ -156,7 +159,14 @@ def config(installed=False):
     band_edges(cfg["learn_board_bands_c"], 20, 110)
     for k in ("learn_up_step", "learn_down_step"):
         multiple(cfg[k], 5)
-    number(cfg["learn_probe_s"], 60, 2592000)
+    number(cfg["learn_probe_s"], 60, 2592000)        # ignored since 0.11: retries follow the evidence
+    number(cfg["learn_target_h"], 0.1, 10000)
+    number(cfg["learn_confidence"], 0.5, 0.999)
+    number(cfg["learn_half_life_h"], 1, 100000)
+    number(cfg["learn_prior_h"], 0.1, 100000)
+    if gamma_p(PRIOR_DROPS, cfg["learn_prior_h"] / cfg["learn_target_h"]) < cfg["learn_confidence"]:
+        # Otherwise a level with a faded drop would never count as safe again.
+        raise ValueError("learn_prior_h is too small for learn_target_h and learn_confidence")
     triple(cfg["learn_cap"])
     if type(cfg["log_csv"]) != bool:
         raise ValueError("log_csv must be a boolean")
@@ -331,18 +341,73 @@ def cap_level(row_floors, cap):
     return sum(max(0, int(top - p) // 5 * 5) for p, top in zip(row_floors, cap))
 
 
+def gamma_p(a, x):
+    """Regularized lower incomplete gamma function P(a, x): the chance that a Gamma(a) value is at
+    most x. Series below a + 1, continued fraction above (the usual split; both converge fast)."""
+    if x <= 0:
+        return 0.0
+    scale = math.exp(a * math.log(x) - x - math.lgamma(a))
+    if x < a + 1:
+        term = total = 1 / a
+        n = a
+        while term > total * 1e-14:
+            n += 1
+            term *= x / n
+            total += term
+        return min(1.0, total * scale)
+    tiny = 1e-300
+    b = x + 1 - a
+    c, d = 1 / tiny, 1 / b
+    h = d
+    for i in range(1, 1000):
+        an = -i * (i - a)
+        b += 2
+        d = an * d + b
+        c = b + an / c
+        d = 1 / (d if abs(d) > tiny else tiny)
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        if abs(d * c - 1) < 1e-14:
+            break
+    return max(0.0, 1 - h * scale)
+
+
+def gamma_quantile(p, a):
+    """The value a Gamma(a) variable stays below with probability p (bisection on gamma_p). Times
+    learn_target_h it is the hours a level needs to count as safe with a - 0.5 drops: the numbers
+    in the README and the tests. Memory.safe() asks the same question through gamma_p directly."""
+    low, high = 0.0, max(1.0, a)
+    while gamma_p(a, high) < p:
+        high *= 2
+    for _ in range(100):
+        mid = (low + high) / 2
+        if gamma_p(a, mid) < p:
+            low = mid
+        else:
+            high = mid
+    return high
+
+
+def blank_cell(**fields):
+    return dict(dict(level=0, clean_s=0, drops=0, last_drop=None, tally={}), **fields)
+
+
 class Memory:
     """What auto mode has learned, per situation. A cell is a GPU-power band and a board-temperature
     band ("<gpu edge>|<board edge>"), independent of the table rows, so a new table keeps the memory.
-    `level` is the added airflow (points over the three fans together), `bad` the highest level that
-    still dropped packets, `clean_s` the clean streaming time at the current level."""
-    BLANK = dict(level=0, bad=None, clean_s=0, probe_n=0, probed=False, drops=0, last_drop=None)
+    `level` is the added airflow (points over the three fans together) and `clean_s` the clean
+    streaming time since it last changed. `tally` is the evidence: per level, the seconds of clean
+    streaming and the drop boosts seen there, both fading with streaming time in the cell. A level
+    counts as safe when its drop rate is, with learn_confidence, below one per learn_target_h (see
+    safe() and breaking()); `drops` and `last_drop` are plain history."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.cells = {}
         self.recent = {}          # per cell, this run only: last boost time, boosts at the cap
         self.notes = []           # journal events for the caller to publish
+        self.cache = {}           # per cell: estimate() and the wait for a held level
+        self.aged = 0             # counted seconds since the cache was cleared
         self.urgent = self.dirty = self.unreadable = False
 
     def keys(self):
@@ -355,34 +420,65 @@ class Memory:
         memory = cls(cfg)
         if isinstance(raw, dict) and "version" not in raw and "margins" in raw:
             memory.migrate(raw["margins"])
-        elif not isinstance(raw, dict) or type(raw.get("version")) != int or raw["version"] != STATE_VERSION:
+        elif (not isinstance(raw, dict) or type(raw.get("version")) != int
+              or raw["version"] not in (2, STATE_VERSION)):
             memory.unreadable = True
         else:
             cells = raw.get("cells")
+            parse = cls.parse_v2 if raw["version"] == 2 else cls.parse
             for key in memory.keys() & (cells.keys() if isinstance(cells, dict) else set()):
                 try:
-                    c = {**cls.BLANK, **cells[key]}
-                    if c.keys() != cls.BLANK.keys():
-                        raise ValueError("unknown cell field")
-                    multiple(c["level"])
-                    if c["bad"] is not None:
-                        multiple(c["bad"])
-                    number(c["clean_s"], 0, 1e9)
-                    for k in ("probe_n", "drops"):
-                        if type(c[k]) != int or not 0 <= c[k] <= 1e9:
-                            raise ValueError(f"invalid {k}")
-                    if type(c["probed"]) != bool or not (c["last_drop"] is None or (
-                            isinstance(c["last_drop"], str) and len(c["last_drop"]) <= 40)):
-                        raise ValueError("invalid cell")
-                except (TypeError, ValueError):
+                    memory.cells[key] = parse(cells[key])
+                except (AttributeError, TypeError, ValueError):
                     continue
-                memory.cells[key] = c
             try:
                 old = validate_table(raw["table"])
             except (KeyError, TypeError, ValueError):
                 old = cfg["table"]
             memory.rebase(old)
+            # An older format is rewritten at once.
+            memory.urgent = memory.urgent or (raw["version"] != STATE_VERSION and bool(memory.cells))
         return memory
+
+    @staticmethod
+    def parse(cell):
+        c = blank_cell(**cell)
+        if c.keys() != blank_cell().keys():
+            raise ValueError("unknown cell field")
+        multiple(c["level"])
+        number(c["clean_s"], 0, 1e9)
+        if type(c["drops"]) != int or not 0 <= c["drops"] <= 1e9:
+            raise ValueError("invalid drops")
+        if not (c["last_drop"] is None or (isinstance(c["last_drop"], str) and len(c["last_drop"]) <= 40)):
+            raise ValueError("invalid cell")
+        if not isinstance(c["tally"], dict) or len(c["tally"]) > 4 * MAX_TALLY:
+            raise ValueError("invalid tally")
+        tally = {}
+        for level, entry in c["tally"].items():
+            if not isinstance(entry, list) or len(entry) != 2 or str(int(level)) != level:
+                raise ValueError("invalid tally")
+            tally[multiple(int(level))] = [number(entry[0], 0, 1e9), number(entry[1], 0, 1e4)]
+        c["tally"] = tally
+        Memory.prune(c)
+        return c
+
+    @staticmethod
+    def parse_v2(cell):
+        """Version 2 kept a level, the highest level that dropped (`bad`) and probe counters. The same
+        behaviour as evidence: the clean time at the level, and at `bad` one drop plus one per failed
+        probe, so the cell still holds one step above it and tries below only later."""
+        old = dict(level=0, bad=None, clean_s=0, probe_n=0, probed=False, drops=0, last_drop=None)
+        c = {**old, **cell}
+        if c.keys() != old.keys() or type(c["probed"]) != bool:
+            raise ValueError("unknown cell field")
+        if type(c["probe_n"]) != int or not 0 <= c["probe_n"] <= 1e9:
+            raise ValueError("invalid probe_n")
+        new = Memory.parse({k: c[k] for k in ("level", "clean_s", "drops", "last_drop")})
+        if c["clean_s"]:
+            new["tally"][c["level"]] = [c["clean_s"], 0]
+        if c["bad"] is not None:
+            new["tally"].setdefault(multiple(c["bad"]), [0, 0])[1] += 1 + min(c["probe_n"], 3)
+        return new
 
     def migrate(self, margins):
         """Version 1 kept one margin per table row, added to all three fans."""
@@ -393,13 +489,13 @@ class Memory:
                 continue
             if margin > 0:
                 for board in [0, *self.cfg["learn_board_bands_c"]]:
-                    self.cells[f"{gpu:g}|{board:g}"] = dict(self.BLANK, level=math.ceil(3 * margin / 5) * 5)
+                    self.cells[f"{gpu:g}|{board:g}"] = blank_cell(level=math.ceil(3 * margin / 5) * 5)
         self.urgent = bool(self.cells)
 
     def rebase(self, old_table):
         """After a table change, keep each cell's floors: the smallest level that gives every fan at
-        least its old learned floor, and as `bad` the highest level that gives no fan more than the
-        old bad floors."""
+        least its old learned floor. Clean time moves the same way (more air is at least as safe);
+        drops move to the highest level that gives no fan more than the floors they happened at."""
         weights, cap = self.cfg["noise_weights"], self.cfg["learn_cap"]
         for key, c in self.cells.items():
             gpu = float(key.split("|")[0])
@@ -407,81 +503,191 @@ class Memory:
             if list(old) == list(new):
                 continue
             levels = {level: spread(new, level, weights, cap) for level in range(0, cap_level(new, cap) + 5, 5)}
-            wanted = spread(old, c["level"], weights, cap)
-            c["level"] = next((level for level, floors in levels.items()
-                               if all(a >= b for a, b in zip(floors, wanted))), max(levels))
-            if c["bad"] is not None:
-                was = spread(old, c["bad"], weights, cap)
-                c["bad"] = max((level for level, floors in levels.items()
-                                if all(a <= b for a, b in zip(floors, was))), default=None)
-            c["clean_s"] = 0
+            def up(level):
+                wanted = spread(old, level, weights, cap)
+                return next((k for k, floors in levels.items() if all(a >= b for a, b in zip(floors, wanted))),
+                            max(levels))
+            def down(level):
+                was = spread(old, level, weights, cap)
+                return max((k for k, floors in levels.items() if all(a <= b for a, b in zip(floors, was))),
+                           default=None)
+            tally = {}
+            for level, (seconds, drops) in c["tally"].items():
+                if seconds:
+                    tally.setdefault(up(level), [0, 0])[0] += seconds
+                if drops and down(level) is not None:
+                    tally.setdefault(down(level), [0, 0])[1] += drops
+            c.update(level=up(c["level"]), clean_s=0, tally=tally)
             self.urgent = True
+
+    @staticmethod
+    def prune(c):
+        """Keep the state small: forget levels whose evidence has faded away, and beyond MAX_TALLY
+        levels the ones with the least evidence."""
+        tally = c["tally"]
+        for level in [k for k, (seconds, drops) in tally.items() if seconds < 1 and drops < 0.005]:
+            del tally[level]
+        while len(tally) > MAX_TALLY:
+            del tally[min((k for k in tally if k != c["level"]), key=lambda k: tally[k][::-1])]
 
     def dump(self):
         return dict(version=STATE_VERSION, table=self.cfg["table"],
-                    cells={k: dict(c, clean_s=round(c["clean_s"])) for k, c in sorted(self.cells.items())
-                           if c != self.BLANK})
+                    cells={k: dict(c, clean_s=round(c["clean_s"]),
+                                   tally={str(level): [round(c["tally"][level][0], 1), round(c["tally"][level][1], 4)]
+                                          for level in sorted(c["tally"])})
+                           for k, c in sorted(self.cells.items()) if c != blank_cell()})
+
+    def related(self, key, hotter):
+        """The other cells of this GPU band with a hotter (or cooler) board band."""
+        gpu, board = key.split("|")
+        return [k for k in self.cells if k.split("|")[0] == gpu
+                and k != key and (float(k.split("|")[1]) > float(board)) == hotter]
+
+    def safe(self, drops, seconds, prior_h):
+        """Is the drop rate behind this evidence below the target, with the configured confidence?
+        Gamma-Poisson: half a drop in `prior_h` hours to start with, then count drops and hours."""
+        expected = (prior_h + seconds / 3600) / self.cfg["learn_target_h"]     # drops at the target rate
+        return gamma_p(PRIOR_DROPS + drops, expected) >= self.cfg["learn_confidence"]
+
+    def certified(self, key, level, prior_h, tally=None):
+        """More airflow never hurts, so a level is at least as safe as the levels below it, and as
+        the same levels with a hotter board. Its drops are therefore weighed against the clean time
+        of any range of levels up to it, alone or together with the hotter cells' evidence there."""
+        own = self.cells[key]["tally"] if tally is None else tally
+        hotter = [self.cells[k]["tally"] for k in self.related(key, True)]
+        seconds = drops = 0
+        for low in sorted({0, *(k for k in own if k <= level)}, reverse=True):
+            if low in own:
+                seconds, drops = seconds + own[low][0], drops + own[low][1]
+            if self.safe(drops, seconds, prior_h):
+                return True
+            shared = [t[k] for t in hotter for k in t if low <= k <= level]
+            if shared and self.safe(drops + sum(e[1] for e in shared), seconds + sum(e[0] for e in shared), prior_h):
+                return True
+        return False
+
+    def breaking(self, key, tally=None):
+        """The cell's breaking point: one step above the highest level whose drops are not outweighed
+        by clean time. Untried levels get the benefit of the doubt (learn_prior_h)."""
+        own = self.cells[key]["tally"] if tally is None else tally
+        for level in sorted(own, reverse=True):
+            if own[level][1] > 0 and not self.certified(key, level, self.cfg["learn_prior_h"], tally):
+                return min(MAX_LEVEL, level + self.cfg["learn_down_step"])
+        return 0
+
+    def estimate(self, key):
+        """`estimate`: the breaking point. `proven`: the quietest level at or above it that real
+        clean hours alone (no benefit of the doubt) show to be safe, or None. Then the evidence."""
+        cached = self.cache.setdefault(key, {})
+        if "estimate" not in cached:
+            c = self.cells.get(key)
+            point = self.breaking(key) if c else 0
+            tally = c["tally"] if c else {}
+            cached.update(estimate=point, stream_h=round(sum(e[0] for e in tally.values()) / 3600, 1),
+                          evidence_drops=round(sum(e[1] for e in tally.values()), 1),
+                          proven=next((k for k in sorted(tally) if k >= point and self.certified(key, k, 0)), None))
+        return {k: cached[k] for k in ("estimate", "proven", "stream_h", "evidence_drops")}
+
+    def inherited(self, key):
+        """A hotter board never needs less airflow: the breaking points of this GPU band's cooler cells."""
+        return max((self.estimate(k)["estimate"] for k in self.related(key, False)), default=0)
+
+    def floor(self, key):
+        """The level this cell does not step below for now."""
+        return max(self.estimate(key)["estimate"], self.inherited(key))
 
     def level(self, key):
-        return self.cells[key]["level"] if key in self.cells else 0
+        return max(self.cells[key]["level"] if key in self.cells else 0, self.inherited(key))
 
-    def floor(self, c):
-        """A cell never steps down to within one step of a level that dropped."""
-        return 0 if c["bad"] is None else c["bad"] + self.cfg["learn_down_step"]
+    def acting(self, key):
+        """estimate() as the cell acts on it: with the cooler cells' breaking points applied."""
+        found, floor = self.estimate(key), self.floor(key)
+        return dict(found, estimate=floor, proven=None if (found["proven"] or 0) < floor else found["proven"])
 
-    def wait(self, c):
-        """Clean streaming seconds its current level needs before the next step down (None: none due)."""
-        if c["level"] > self.floor(c):
-            return self.cfg["clean_s"]
-        # Held just above a level that dropped: try below it only rarely, and back off after a failure.
-        return None if c["bad"] is None else self.cfg["learn_probe_s"] * 2 ** min(c["probe_n"], 6)
+    def wait(self, key):
+        """Clean streaming seconds until the next step down (None: nothing of its own to step down).
+        Above the breaking point that is the rest of clean_s; held at it, the time the evidence
+        against the level below needs to fade (found by bisection, as if no more drops come)."""
+        level = self.level(key)
+        if level <= self.inherited(key):
+            return None
+        c = self.cells[key]
+        rest = max(0, self.cfg["clean_s"] - c["clean_s"])
+        if level > self.floor(key):
+            return rest
+        cached = self.cache.setdefault(key, {})
+        if "fade_s" not in cached:
+            half = self.cfg["learn_half_life_h"] * 3600
+            low, high = 0, 10 * half
+            for _ in range(16):
+                mid = (low + high) / 2
+                fade = 0.5 ** (mid / half)
+                faded = {k: [seconds * fade, drops * fade] for k, (seconds, drops) in c["tally"].items()}
+                if self.breaking(key, faded) < level:
+                    high = mid
+                else:
+                    low = mid
+            cached["fade_s"] = high
+        return max(rest, cached["fade_s"])
 
-    def rise(self, key, now, cap):
-        """A drop boost in this cell: remember the level as bad and add airflow."""
-        c = self.cells.setdefault(key, dict(self.BLANK))
+    def rise(self, key, now, cap, in_force=None):
+        """A drop boost in this cell: count it at the airflow that was in force and add airflow."""
+        c = self.cells.setdefault(key, blank_cell())
         recent = self.recent.setdefault(key, dict(boost_at=None, at_cap=0))
-        old = c["level"]
+        old = self.level(key)
+        again = recent["boost_at"] is not None and now - recent["boost_at"] < REPEAT_BOOST_S
+        recent["boost_at"] = now
         if old >= cap:
             recent["at_cap"] += 1
             if recent["at_cap"] == 3:
                 self.notes.append(f"learned {key}: drops persist at full airflow; probably not cooling")
-        again = recent["boost_at"] is not None and now - recent["boost_at"] < REPEAT_BOOST_S
-        recent["boost_at"] = now
-        if c["probed"]:
-            c["probe_n"] += 1
+            # Drops even at full airflow say more air is not the cure here, so no level is known to
+            # be bad: forget the evidence and let the hourly steps down bring the fans back once
+            # drops stop, instead of holding them at the cap until it fades.
+            c["tally"] = {}
+        else:
+            # The ramp may not have reached the level yet: the drop belongs to the lower airflow.
+            c["tally"].setdefault(old if in_force is None else min(old, in_force), [0, 0])[1] += 1
+        self.cache.clear()
+        # Always up at once, by a fixed step (doubled on a quick repeat): the audio is dropping now.
+        # How far the level comes back down afterwards is decided by the evidence.
         step = self.cfg["learn_up_step"] * (2 if again else 1)
-        # Drops even at full airflow say more air is not the cure here, so no level is known to be
-        # safe: forget the bound and let the hourly steps down bring the fans back once drops stop,
-        # instead of holding them at the cap until a probe many hours later.
-        bad = None if old >= cap else max(old, c["bad"] or 0)
-        c.update(bad=bad, level=max(old, min(cap, old + step)), clean_s=0,
-                 probed=False, drops=c["drops"] + 1,
+        c.update(level=max(old, min(cap, max(old + step, self.floor(key)))), clean_s=0, drops=c["drops"] + 1,
                  last_drop=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        self.prune(c)
         self.urgent = True
         if c["level"] != old:
             self.notes.append(f"learned {key}: level {old} -> {c['level']} (drops)")
 
     def clean(self, key, seconds):
-        """Clean streaming time at this cell's own airflow; enough of it steps the level down."""
-        c = self.cells.get(key)
-        wait = c and self.wait(c)
-        if wait is None:
-            return
-        c["clean_s"] += seconds
+        """Clean streaming time at this cell's own airflow: evidence for its level, and time for the
+        cell's older evidence to fade. After clean_s of it the level steps down, if the estimate
+        allows the level below."""
+        cfg = self.cfg
+        c = self.cells.setdefault(key, blank_cell())
+        level = self.level(key)
+        fade = 0.5 ** (seconds / (cfg["learn_half_life_h"] * 3600))
+        for entry in c["tally"].values():
+            entry[0] *= fade
+            entry[1] *= fade
+        c["tally"].setdefault(level, [0, 0])[0] += seconds
+        c["clean_s"] = min(c["clean_s"] + seconds, 1e9)
         self.dirty = True
-        if c["clean_s"] < wait:
+        self.aged += seconds
+        if self.aged >= 60:     # estimates move slowly: refresh them once a minute
+            self.aged = 0
+            self.cache.clear()
+            self.prune(c)
+        if c["clean_s"] < cfg["clean_s"] or level <= self.floor(key):
             return
-        why = f"clean {c['clean_s'] / 60:.0f} min"
-        if c["level"] <= self.floor(c):
-            # Probe: allow one step below the level that once dropped. A drop there raises it again.
-            step = self.cfg["learn_down_step"]
-            c.update(bad=c["bad"] - step if c["bad"] >= step else None, probed=True)
-            why = f"probe after {c['clean_s'] / 3600:.0f} h clean"
-        old = c["level"]
-        c.update(level=min(old, max(self.floor(c), old - self.cfg["learn_down_step"])), clean_s=0)
+        new = max(self.floor(key), level - cfg["learn_down_step"])
+        why = (f"clean {c['clean_s'] / 60:.0f} min" if c["clean_s"] < 2 * cfg["clean_s"]
+               else f"retry after {c['clean_s'] / 3600:.0f} h clean")
+        c.update(level=new, clean_s=0)
         self.recent.get(key, {})["at_cap"] = 0
+        self.cache.clear()
         self.urgent = True
-        self.notes.append(f"learned {key}: level {old} -> {c['level']} ({why})")
+        self.notes.append(f"learned {key}: level {level} -> {new} ({why})")
 
 
 class Policy:
@@ -506,25 +712,34 @@ class Policy:
         """The pre-0.9 status field, for older panels: per table row, a third of its highest level."""
         table = self.cfg["table"]
         out = {str(row["min_gpu_w"]): 0 for row in table}
-        for key, c in self.memory.cells.items():
+        for key in self.memory.cells:
             row = str(row_for(table, float(key.split("|")[0]))["min_gpu_w"])
-            out[row] = max(out[row], round(c["level"] / 3, 2))
+            out[row] = max(out[row], round(self.memory.level(key) / 3, 2))
         return out
 
     def learning(self, now):
-        """The current cell and everything learned, for status.json."""
+        """The current cell and everything learned, for status.json. `bad`, `held` and `next_down_s`
+        are what panels before 0.11 show."""
         cfg, memory = self.cfg, self.memory
-        c = memory.cells.get(self.cell, memory.BLANK)
-        wait = memory.wait(c)
-        floors = spread(self.row["floors"], c["level"], cfg["noise_weights"], cfg["learn_cap"])
+        def bad(point):
+            return point - cfg["learn_down_step"] if point else None
+        acting = memory.acting(self.cell)
+        level, wait = memory.level(self.cell), memory.wait(self.cell)
+        floors = spread(self.row["floors"], level, cfg["noise_weights"], cfg["learn_cap"])
+        cells = {key: dict(level=c["level"], bad=bad(memory.estimate(key)["estimate"]), clean_s=c["clean_s"],
+                           drops=c["drops"], last_drop=c["last_drop"], **memory.estimate(key))
+                 for key, c in memory.dump()["cells"].items()}
         return dict(cell=self.cell, gpu_band=span(self.gpu_band, cfg["learn_gpu_bands_w"]),
                     board_band=span(self.board_band, cfg["learn_board_bands_c"]),
-                    level=c["level"], bad=c["bad"], added=[a - b for a, b in zip(floors, self.row["floors"])],
-                    clean_s=round(c["clean_s"]), held=c["bad"] is not None and c["level"] <= memory.floor(c),
-                    next_down_s=None if wait is None else max(0, round(wait - c["clean_s"])),
+                    level=level, bad=bad(acting["estimate"]),
+                    added=[a - b for a, b in zip(floors, self.row["floors"])],
+                    clean_s=round(memory.cells.get(self.cell, blank_cell())["clean_s"]),
+                    held=0 < level <= acting["estimate"], next_down_s=wait and round(wait),
                     in_cell_s=0 if self.cell_since is None else round(now - self.cell_since),
+                    **acting, inherited=memory.inherited(self.cell),
+                    target_h=cfg["learn_target_h"], confidence=cfg["learn_confidence"],
                     edges=dict(gpu_w=cfg["learn_gpu_bands_w"], board_c=cfg["learn_board_bands_c"]),
-                    cells=memory.dump()["cells"])
+                    cells=cells)
 
     def step(self, now, gpu, cpu, *, active=False, traffic=False, drops=0, degraded=False,
              mode="auto", controlled=True, board=None):
@@ -564,12 +779,16 @@ class Policy:
             self.bad_samples = 0
             event = "USB drop boost"
             if learn:
-                self.memory.rise(key, now, cap_level(row["floors"], cap))
-            after = self.memory.cells.get(key, Memory.BLANK)
+                # Airflow above the row, in level points; a boost or a preset may have left more.
+                in_force = max(0, int(sum(self.ramp.floors) - sum(row["floors"])) // 5 * 5)
+                self.memory.rise(key, now, cap_level(row["floors"], cap), in_force)
+            after = self.memory.level(key) if gpu is not None else 0
+            estimate = self.memory.acting(key)
             self.last_boost = dict(
                 cell=key, in_cell_s=now - self.cell_since, drops=drops, smoothed_gpu_w=self.gpu,
-                floors=self.ramp.floors, level=(level, after["level"] if gpu is not None else 0),
-                bad=after["bad"], target=spread(row["floors"], after["level"], weights, cap))
+                floors=self.ramp.floors, level=(level, after), estimate=estimate,
+                bad=estimate["estimate"] - cfg["learn_down_step"] if estimate["estimate"] else None,
+                target=spread(row["floors"], after, weights, cap))
         elif (learn and active and traffic and not drops and key == self.settled
               # Leftover airflow from a boost, a preset or a hotter cell proves nothing about this level.
               and all(abs(have - want) <= 5 for have, want in zip(self.ramp.floors, learned))):
@@ -591,17 +810,22 @@ class Policy:
 def drop_report(values, board, info, rates=None):
     """One journal line with the conditions of a drop boost (`info` is Policy.last_boost), so a
     stutter can be traced to its load, temperatures, airflow and chipset traffic (`rates`, from
-    IoRates: disk_mbps is read/write per SSD, net_mbps is received/sent) afterwards."""
+    IoRates: disk_mbps is read/write per SSD, net_mbps is received/sent) afterwards. `estimate` is
+    the cell's breaking point after this drop, `proven` the level clean hours alone show to be safe,
+    `evidence` the faded drops/streaming hours behind both."""
     def show(v):
         if isinstance(v, (list, tuple)):
             return "/".join(show(x) for x in v)
         return "-" if v is None else f"{round(v, 1):g}" if type(v) in (int, float) else str(v)
+    estimate = info["estimate"]
     fields = dict(cell=info["cell"], in_cell_s=round(info["in_cell_s"]), drops=info["drops"],
                   gpu_w=values.get("gpu_w"), smoothed_gpu_w=info["smoothed_gpu_w"],
                   cpu_w=values.get("cpu_w"), board_c=values.get("board_c"), cpu_c=values.get("cpu_c"),
                   gpu_c=values.get("gpu_c"), rpm=[values.get(fan + "_rpm") for fan in FANS],
                   floors=info["floors"], level="->".join(show(v) for v in info["level"]), bad=info["bad"],
-                  target=info["target"], profile=values.get("profile"), **board, **io_summary(rates))
+                  target=info["target"], estimate=estimate["estimate"], proven=estimate["proven"],
+                  evidence=f"{estimate['evidence_drops']:g}/{estimate['stream_h']:g}h",
+                  profile=values.get("profile"), **board, **io_summary(rates))
     return "drop conditions: " + " ".join(f"{k}={show(v)}" for k, v in fields.items())
 
 
@@ -1036,7 +1260,8 @@ def main(argv=None):
             feedback = feedback or "drops" in row
             print(json.dumps(row))
         if feedback:    # only the service's own CSVs carry audio, so only they can teach anything
-            print(json.dumps({"learned": memory.dump()}))
+            print(json.dumps({"learned": memory.dump(),
+                              "estimate": {key: memory.estimate(key) for key in sorted(memory.cells)}}))
     elif args.dry_run:
         run_service(True, args.seconds)
     elif os.geteuid() != 0:

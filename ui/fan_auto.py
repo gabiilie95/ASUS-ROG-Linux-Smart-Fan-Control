@@ -80,8 +80,9 @@ def band_label(low, high, unit):
 
 
 def learned_text(s):
-    """The "Learned airflow" value: the current situation, what happens next, and up to four other
-    situations with airflow added. Services before 0.9 report one margin per table row instead."""
+    """The "Learned airflow" value: the current situation, what the service has concluded there
+    (services since 0.11), what happens next, and up to four other situations with airflow added.
+    Services before 0.9 report one margin per table row instead."""
     learning = s.get("learning")
     if learning is None:
         margins = sorted(s.get("margins", {}).items(), key=lambda x: float(x[0]))
@@ -91,14 +92,25 @@ def learned_text(s):
         return band_label(*gpu, "W") + " · " + band_label(*board, "°C")
     lines = ["Now: %s  +%s" % (situation(learning["gpu_band"], learning["board_band"]),
                                 "/".join(f"{v:g}" for v in learning["added"]))]
+    if learning.get("estimate") is not None:
+        # "Safe from": the breaking point, in points over the three fans. In brackets the level that
+        # clean hours alone prove at the service's confidence. Then the recent (fading) evidence.
+        proven = learning.get("proven")
+        drops = learning.get("evidence_drops") or 0
+        lines.append("Safe from ~+%g (%.0f%% %s) · %g drop%s in %g h" % (
+            learning["estimate"], 100 * learning.get("confidence", 0.9),
+            "not proven yet" if proven is None else f"+{proven:g}",
+            drops, "" if drops == 1 else "s", learning.get("stream_h") or 0))
     wait = learning.get("next_down_s")
     if wait is None:
-        lines.append("Nothing added here")
+        lines.append("Follows a cooler situation" if learning.get("inherited") and learning["level"] > 0
+                     else "Nothing added here")
     else:
         minutes = math.ceil(wait / 60)
         when = f"{minutes} min" if minutes < 120 else f"{minutes / 60:.0f} h"
-        lines.append(f"Holding above a level that dropped · next step down in {when}" if learning.get("held")
-                     else f"Next step down in {when} of clean audio")
+        lines.append(("Holding at the breaking point · next try below in about %s" if "estimate" in learning
+                      else "Holding above a level that dropped · next step down in %s") % when
+                     if learning.get("held") else f"Next step down in {when} of clean audio")
     edges = learning.get("edges", {})
     def span(low, key):
         return low, next((e for e in edges.get(key, []) if e > low), None)

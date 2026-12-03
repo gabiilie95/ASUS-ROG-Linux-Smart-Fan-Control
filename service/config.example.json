@@ -28,6 +28,10 @@
   "learn_up_step": 30,
   "learn_down_step": 15,
   "learn_probe_s": 28800,
+  "learn_target_h": 8,
+  "learn_confidence": 0.9,
+  "learn_half_life_h": 40,
+  "learn_prior_h": 24,
   "learn_cap": [100,100,100],
   "noise_weights": [1,1,2],
   "log_csv": false
