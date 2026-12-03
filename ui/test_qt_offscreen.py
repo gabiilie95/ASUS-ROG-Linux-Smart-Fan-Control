@@ -836,6 +836,40 @@ def tray_model_tests():
                                 "<25 W · <55 °C +30 pts   25–50 W · <55 °C +30 pts",
                                 "50–110 W · 55–65 °C +30 pts   ≥140 W · 65–75 °C +30 pts"],
           "learned airflow: at most four other situations, two per line")
+    # Services since 0.11 add what the evidence says: the breaking point, the proven level, the tallies.
+    new = dict(learning, cell="0|0", gpu_band=[0, 25], board_band=[0, 55], level=30, bad=0, added=[10, 10, 10],
+               estimate=15, proven=30, stream_h=14.0, evidence_drops=2.0, inherited=0, target_h=8, confidence=0.9,
+               held=False, next_down_s=1500,
+               cells={"0|0": dict(level=30, bad=0, clean_s=2100, drops=3, last_drop=None, estimate=15, proven=30,
+                                  stream_h=14.0, evidence_drops=2.0),
+                      "50|55": dict(level=45, bad=30, estimate=45, proven=None, stream_h=0.3, evidence_drops=1.9)})
+    check(core.validate_fand_sample(fand_sample(learning=new)) is not None
+          and fan_auto.learned_text(fand_sample(learning=new)).splitlines() == [
+              "Now: <25 W · <55 °C  +10/10/10", "Safe from ~+15 (90% +30) · 2 drops in 14 h",
+              "Next step down in 25 min of clean audio", "50–110 W · 55–65 °C +45 pts"],
+          "learned airflow: breaking point, proven level and evidence of the current situation")
+    held = dict(new, level=120, added=[45, 40, 35], estimate=120, proven=None, stream_h=57.7, evidence_drops=1.5,
+                held=True, next_down_s=105900, confidence=0.95)
+    check(fan_auto.learned_text(fand_sample(learning=held)).splitlines()[:3] == [
+              "Now: <25 W · <55 °C  +45/40/35", "Safe from ~+120 (95% not proven yet) · 1.5 drops in 57.7 h",
+              "Holding at the breaking point · next try below in about 29 h"],
+          "learned airflow: held at the breaking point until the evidence fades")
+    fresh = dict(new, level=0, bad=None, added=[0, 0, 0], estimate=0, proven=None, stream_h=0, evidence_drops=1.0,
+                 next_down_s=None, cells={})
+    check(fan_auto.learned_text(fand_sample(learning=fresh)).splitlines() == [
+              "Now: <25 W · <55 °C  +0/0/0", "Safe from ~+0 (90% not proven yet) · 1 drop in 0 h", "Nothing added here"]
+          and fan_auto.learned_text(fand_sample(learning=dict(fresh, level=120, added=[45, 40, 35], inherited=120)))
+          .splitlines()[2] == "Follows a cooler situation",
+          "learned airflow: nothing added, and a level taken over from a cooler situation")
+    for bad in (dict(estimate=305), dict(estimate="15"), dict(proven=-5), dict(stream_h=-1), dict(evidence_drops="2"),
+                dict(evidence_drops=float("inf")), dict(inherited=400), dict(confidence="high"),
+                dict(cells={"0|0": dict(level=30, estimate=1000)}), dict(cells={"0|0": dict(level=30, stream_h=-2)})):
+        try:
+            core.validate_fand_sample(fand_sample(learning=dict(new, **bad)))
+            ok = False
+        except (ValueError, TypeError, KeyError):
+            ok = True
+        check(ok, "status: invalid evidence %s rejected" % next(iter(bad)))
     warm = dict(name="USB interface", packets=16000, skipped=10, warmup_skipped=10, drops_per_s=5.0)
     real = dict(name="USB interface", packets=16000, skipped=20, warmup_skipped=10, drops_per_s=10.0)
     check(m.usb_drops(fand_sample(usb=dict(audio_active=True, error=None, devices=[warm]))) == 0

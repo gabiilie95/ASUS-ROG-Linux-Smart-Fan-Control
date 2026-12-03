@@ -501,8 +501,20 @@ def validate_fand_sample(s):
             metric(v)
             if (v is None and not optional) or (v is not None and not 0 <= v <= 300):
                 raise ValueError("Invalid learned airflow")
+        def evidence(entry):
+            # Services since 0.11: the breaking point, the level clean hours prove, and the tallies.
+            points(entry.get("estimate"), True)
+            points(entry.get("proven"), True)
+            for key in ("stream_h", "evidence_drops"):
+                metric(entry.get(key))
+                if entry.get(key) is not None and entry[key] < 0:
+                    raise ValueError("Invalid learned airflow")
         points(learning["level"])
         points(learning.get("bad"), True)
+        points(learning.get("inherited"), True)
+        evidence(learning)
+        for key in ("target_h", "confidence"):
+            metric(learning.get(key))
         if not isinstance(learning["cell"], str) or len(learning["added"]) != 3:
             raise ValueError("Invalid learned airflow")
         for v in learning["added"]:
@@ -523,6 +535,7 @@ def validate_fand_sample(s):
                 raise ValueError("Invalid learned airflow")
             points(cell["level"])
             points(cell.get("bad"), True)
+            evidence(cell)
     usb = s["usb"]
     if not isinstance(usb["devices"], list) or not isinstance(s["events"], list):
         raise ValueError("Invalid service history")

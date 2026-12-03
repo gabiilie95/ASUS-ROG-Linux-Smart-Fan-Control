@@ -369,7 +369,8 @@ values equal to the old defaults (`fall_s` 60, `hold_s` 60, `down_step_s` 20, `c
 Until 0.8 a drop boost added 5 points per fan to that GPU-power row, at most 20, and gave them back
 at 2.5 points per 15 clean minutes. With a table that asks for nothing at desktop load, the fans were
 back at zero a few hours later and the crackle returned. Since 0.9 auto mode remembers how much
-airflow each situation needs.
+airflow each situation needs. Since 0.11 it decides that from evidence: how long each level
+streamed cleanly and how often it dropped.
 - **Situation (cell):** a GPU-power band and a board-temperature band. The edges are 25, 50, 110
   and 140 W (`learn_gpu_bands_w`) and 55, 65 and 75 °C (`learn_board_bands_c`), so there are at most
   20 cells, named by their lower edges: `0|0` is under 25 W and under 55 °C. A band is left
@@ -379,46 +380,87 @@ airflow each situation needs.
   The table stays the minimum. Each 5-point step goes to the fan where it adds the least noise
   (`noise_weights`, the middle fan counts double): a level of 30 on 0/0/0 is 10/10/10, and on
   35/40/70 the CPU and GPU fans rise to 85 before the middle fan moves. `learn_cap` limits each fan.
-- **Up:** a drop boost raises the cell's level by 30 (`learn_up_step`), or by 60 when the cell's
-  last boost was under ten minutes ago, and records the old level as one that dropped. The
-  sample that sees the drops still gets +10/+10/+20 at once.
-- **Down:** after one hour (`clean_s`) of clean streaming in that cell, the level falls by 15
-  (`learn_down_step`). It stops one step above the highest level that dropped.
-- **Clean time** counts only while audio streams without drops in auto mode, with all sensors
-  present and the fans at that cell's own level. Leftover airflow from a boost, a preset or a hotter
-  cell does not count. The time is kept per cell, across other cells and restarts. Nothing decays
-  while a situation does not occur.
-- **Probe:** after 8 hours (`learn_probe_s`) of clean streaming at that stop, the level tries one
-  step lower. If drops return, it goes back up and the next probe waits twice as long (16 h, 32 h, ...;
-  the wait stops doubling at 64 times).
-- **Table change:** each cell is converted so that every fan keeps at least its learned floor.
+- **What is counted:** per cell and per level, the hours of clean streaming and the drop boosts
+  that happened there. Clean time counts only while audio streams without drops in auto mode, with
+  all sensors present and the fans at that cell's own level. Leftover airflow from a boost, a preset
+  or a hotter cell does not count. A drop is counted at the airflow that was in force.
+- **The question:** is this level's drop rate below one drop per 8 hours of audio
+  (`learn_target_h`), with 90 % confidence (`learn_confidence`)? Drops are treated as rare random
+  events (a Poisson rate with a Gamma estimate, the textbook model for "n events in t hours").
+  In hours: a level needs 10.8 clean hours to pass without a drop, 25 with one drop, 37 with two.
+- **Benefit of the doubt:** the table is usually fine, so every level starts as if it had already
+  run 24 hours (`learn_prior_h`) with half a drop. An untried level therefore counts as safe. A
+  level that dropped at once does not; a drop after one clean hour or more is forgiven; two drops
+  need 13 clean hours. A larger value forgives more. The service rejects a value so small that an
+  untried level would not pass (under 11 hours with these defaults).
+- **More air never hurts:** a level's drops are weighed against the clean time at that level and
+  at the levels below it (if less air was fine, this level is too). Clean time above a level proves
+  nothing about it.
+- **Breaking point:** one step (`learn_down_step`, 15) above the highest level that does not pass.
+  This is the cell's estimate. The cell does not step below it.
+- **Up:** a drop boost still acts at once, whatever the evidence says: the sample that sees the
+  drops gets +10/+10/+20, and the level rises by 30 (`learn_up_step`), or by 60 when the cell's last
+  boost was under ten minutes ago.
+- **Down:** after one hour (`clean_s`) of clean streaming at its level, a cell above its breaking
+  point steps down by 15. So there is at most one step down per hour.
+- **One drop is not a verdict:** after an isolated drop at a level with clean hours behind it, the
+  breaking point does not move. The level goes up by 30 and is back two clean hours later.
+- **Fading:** evidence loses half its weight per 40 hours of streaming in that cell
+  (`learn_half_life_h`). Nothing fades while a situation does not occur. 40 hours is one to two
+  weeks of daily listening: long enough to measure a rate of one drop in many hours (a level can
+  hold at most 58 hours of evidence), short enough that a new season, a cleaned fan or a new
+  kernel is believed within a few weeks.
+- **Retries** follow from the fading, there is no timer. A level that dropped once at once is tried
+  again after about 5 hours of clean audio in that cell, after a second failure about 42 hours
+  later. A level that always drops is then tried about every 42 hours: one drop per 42 hours, a
+  fifth of the target rate. If conditions improved, that try succeeds and the level comes down a
+  step per hour.
+- **Related situations:** within one GPU band a hotter board never needs less airflow. A cell
+  starts from, and never goes below, the breaking points of the cooler cells of its GPU band.
+  Clean hours in a hotter cell at the same or less airflow also count for the cooler cells.
+- **Proven:** the quietest level that passes on clean hours alone, without the 24-hour head start.
+  It is shown for information and does not move the fans.
+- **Table change:** each cell is converted so that every fan keeps at least its learned floor. Its
+  clean time moves with it; drops move to the nearest level with no more airflow.
 - **Full airflow:** a drop with a cell already at its cap means more air is not the cure, so the
-  cell forgets which level dropped and steps down hourly again once the drops stop, instead of
-  holding the fans at the cap until a probe. Three such boosts in a row log "drops persist at full
-  airflow; probably not cooling" once.
+  cell forgets its evidence and steps down hourly again once the drops stop. Three such boosts in a
+  row log "drops persist at full airflow; probably not cooling" once.
 - Presets, Off, the sensor fallback and the ramp timing work as before. Learned levels apply in
   auto mode whether or not audio is playing.
 
-The memory is `/var/lib/rog-fand/state.json`. Margins from an older version are converted on the
-first start. An unreadable file is moved to `state.json.bad` and the service starts fresh.
+Until 0.10 the rules were fixed: one drop marked a level as bad, and the level below was tried
+after 8, 16, 32 ... clean hours (`learn_probe_s`, now ignored). Not yet verified on the laptop:
+the new rules passed only the simulated scenarios in `service/test_rog_fand.py`, because drops
+have been too rare since 0.10 to test against. The default numbers are reasoned, not measured.
+
+The memory is `/var/lib/rog-fand/state.json` (version 3: per cell the level and, for at most 12
+levels, clean seconds and drops). It is saved on every level change and every five minutes while
+audio streams. Version 2 files (0.9, 0.10) are converted on the first start: the level stays, and
+the level that had dropped becomes a drop there (plus one per failed probe), so the cell holds
+where it was. Margins from before 0.9 are converted too. An unreadable file is moved to
+`state.json.bad` and the service starts fresh.
 
 Each boost writes one line to the journal with the conditions at that moment
 (`journalctl -u rog-fand | grep "drop conditions"`):
 
 ```
-drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3
+drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 estimate=15 proven=- evidence=1/0.3h profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3
 ```
 
 - `in_cell_s`: time in this cell. `drops`: skipped packets in the sample. `rpm`, `floors` and
   `target` are cpu/gpu/mid; `floors` are those in force when the drops happened, `target` the cell's
   new floors.
-- `level` is before and after, `bad` the highest level that dropped. `-` is a missing reading.
+- `level` is before and after, `bad` the highest level that does not pass. `-` is a missing reading.
+- `estimate` is the cell's breaking point after this drop, `proven` the level that clean hours
+  alone show to be safe, `evidence` the recent drops and streaming hours behind both (faded).
 - `disk_mbps`: read/write MB/s per SSD in the 2 s before the drop. `net_mbps`: received/sent MB/s
   over all network interfaces. High values here point at chipset traffic rather than heat.
-- Level changes appear as events, for example `learned 0|0: level 120 -> 105 (clean 60 min)`.
+- Level changes appear as events, for example `learned 0|0: level 135 -> 120 (clean 60 min)` or
+  `learned 0|0: level 120 -> 105 (retry after 41 h clean)`.
 
 Tip: set `log_csv` to true to keep per-minute samples. `--replay` accepts one such file or the
-whole directory and replays the learning on it, ending with a `{"learned": ...}` line. The files
+whole directory and replays the learning on it, ending with a `{"learned": ..., "estimate": ...}`
+line (the state, and per cell the breaking point, the proven level and the evidence). The files
 are readable by root only. Replay assumes auto mode and counts stream warm-up skips as drops,
 because the CSV does not separate them.
 
@@ -563,8 +605,11 @@ The native panel opens on the **Overview**:
 - **Fans:** each fan's live speed (from the fan sensors, so it shows without the service too, as rpm
   and percent of that fan's full speed) beside its requested floor.
 - **Audio and heat input:** smoothed heat input, USB drops per device and **Learned airflow**: the
-  current situation with the points it adds per fan (`Now: <25 W · <55 °C  +10/10/10`), when the
-  next step down is due, and up to four other situations with airflow added.
+  current situation with the points it adds per fan (`Now: <25 W · <55 °C  +10/10/10`), what the
+  evidence says there (`Safe from ~+15 (90% +30) · 2 drops in 14 h`: the breaking point, the level
+  proven by clean hours alone, and the recent drops and streaming hours, both fading), when the
+  next step down or the next try below the breaking point is due, and up to four other situations
+  with airflow added. All in points over the three fans together.
 - **Sensors:** CPU, GPU, board and power cards. Each value has a five-minute sparkline and a
   **Warm** or **Hot** badge from that sensor's own limits. The board card shows SEN3 (with the
   firmware's 75 C hot and 80 C critical trip points), both memory modules, the Ethernet chip, the

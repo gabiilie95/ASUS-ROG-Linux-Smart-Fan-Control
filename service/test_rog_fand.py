@@ -3,6 +3,7 @@ import contextlib
 import gzip
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -61,24 +62,27 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(event, "USB drop boost")
         self.assertEqual(floors, (45, 50, 90), "the boosting sample gets +10/+10/+20 on the old baseline")
         cell = p.memory.cells["50|55"]
-        self.assertEqual((cell["level"], cell["bad"], cell["drops"]), (30, 0, 1))
+        self.assertEqual((cell["level"], cell["tally"], cell["drops"]), (30, {0: [0, 1]}, 1))
         self.assertEqual(list(p.memory.cells), ["50|55"])
         self.assertEqual(p.margins, {"0": 0, "50": 10, "110": 0, "140": 0})
         self.assertEqual(bad(8)[0], (55, 50, 90), "then the learned level, spread by noise")
         bad(10)
-        self.assertEqual((cell["level"], cell["bad"]), (90, 30), "a repeat within ten minutes doubles the step")
+        self.assertEqual((cell["level"], cell["tally"]), (90, {0: [0, 1], 30: [0, 1]}),
+                         "a repeat within ten minutes doubles the step")
+        self.assertEqual(p.memory.estimate("50|55")["estimate"], 45, "one step above the levels that dropped")
         for t in range(12, 50, 2):
             floors, _ = bad(t)
         self.assertEqual(cell["level"], 155, "35/40/70 saturates 155 points up")
-        self.assertIsNone(cell["bad"], "drops at full airflow leave no level known to be safe")
+        self.assertEqual(cell["tally"], {}, "drops at full airflow are no evidence about airflow")
+        self.assertEqual(p.memory.estimate("50|55")["estimate"], 0)
         self.assertEqual(floors, (100, 100, 100))
         full = [n for n in p.memory.notes if "drops persist at full airflow" in n]
         self.assertEqual(len(full), 1, "logged once")
-        self.assertEqual(p.memory.wait(cell), CFG["clean_s"], "so it steps down after a clean hour, not a probe")
+        self.assertEqual(p.memory.wait("50|55"), CFG["clean_s"], "so it steps down after a clean hour")
 
     def test_step_down_requires_clean_active_time_in_the_same_cell(self):
         memory = fand.Memory(CFG)
-        memory.cells.update({"50|55": dict(memory.BLANK, level=30), "140|75": dict(memory.BLANK, level=60)})
+        memory.cells.update({"50|55": fand.blank_cell(level=30), "140|75": fand.blank_cell(level=60)})
         p = fand.Policy(CFG, memory)
         cell = memory.cells["50|55"]
         def clean(start, end, **changes):
@@ -108,6 +112,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(cell["level"], 0)
         self.assertEqual(memory.cells["140|75"]["level"], 60, "other cells keep their level and time")
         self.assertEqual(memory.cells["140|75"]["clean_s"], 0)
+        self.assertEqual(set(cell["tally"]), {0, 15, 30}, "the clean time is tallied per level")
 
     def test_ramp_per_fan(self):
         ramp = fand.Ramp()
@@ -228,21 +233,29 @@ class FasterResponseTest(unittest.TestCase):
             (Path(tmp) / "config.json").write_text(json.dumps(dict(old, hold_s=60, down_step_s=12, clean_s=900)))
             cfg = fand.config(installed=True)
         self.assertEqual((cfg["hold_s"], cfg["down_step_s"]), (DEFAULTS["hold_s"], 12))
-        self.assertEqual((cfg["clean_s"], cfg["learn_up_step"]), (3600, 30))
+        self.assertEqual((cfg["clean_s"], cfg["learn_up_step"], cfg["learn_half_life_h"]), (3600, 30, 40))
 
     def test_learning_config_is_validated(self):
         for changes in (dict(learn_gpu_bands_w=[50, 25]), dict(learn_gpu_bands_w=[25, 25]),
                         dict(learn_gpu_bands_w=list(range(1, 10))), dict(learn_gpu_bands_w="25"),
                         dict(learn_board_bands_c=[10]), dict(learn_up_step=32), dict(learn_up_step=0),
                         dict(learn_down_step=2.5), dict(learn_probe_s=5), dict(learn_cap=[100, 100]),
-                        dict(learn_cap=[100, 100, 101])):
+                        dict(learn_cap=[100, 100, 101]), dict(learn_target_h=0), dict(learn_confidence=1),
+                        dict(learn_confidence=0.4), dict(learn_half_life_h="40"), dict(learn_prior_h=-1),
+                        # An untried level must count as safe, or nothing would ever be tried again.
+                        dict(learn_prior_h=8), dict(learn_target_h=24), dict(learn_confidence=0.99)):
             with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(fand, "ETC", Path(tmp)), self.assertRaises(ValueError):
                 (Path(tmp) / "config.json").write_text(json.dumps(changes))
                 fand.config(installed=True)
         with tempfile.TemporaryDirectory() as tmp, patch.object(fand, "ETC", Path(tmp)):
-            (Path(tmp) / "config.json").write_text(json.dumps(dict(learn_gpu_bands_w=[], learn_cap=[90, 90, 80])))
+            (Path(tmp) / "config.json").write_text(json.dumps(dict(
+                learn_gpu_bands_w=[], learn_cap=[90, 90, 80], learn_target_h=4, learn_confidence=0.95,
+                learn_half_life_h=20, learn_prior_h=16, learn_probe_s=600)))
             cfg = fand.config(installed=True)
+        self.assertEqual((cfg["learn_target_h"], cfg["learn_prior_h"]), (4, 16))
+        self.assertEqual([DEFAULTS[k] for k in ("learn_target_h", "learn_confidence", "learn_half_life_h",
+                                                "learn_prior_h")], [8, 0.9, 40, 24])
         self.assertEqual(fand.Memory(cfg).keys(), {"0|0", "0|55", "0|65", "0|75"})
 
 
@@ -512,8 +525,9 @@ class LifecycleTest(unittest.TestCase):
         usb = dict(audio_active=True, devices=[dict(skipped=2)], error=None)
         logs = self.live_loop([sample] * 3, usb)
         state = fand.read_json(self.path / "state.json")
-        self.assertEqual((state["version"], state["table"]), (2, CFG["table"]))
+        self.assertEqual((state["version"], state["table"]), (3, CFG["table"]))
         self.assertEqual(list(state["cells"]), ["50|65"])
+        self.assertEqual(state["cells"]["50|65"]["tally"], {"0": [0, 1]})
         self.assertEqual(fand.Memory.load(state, CFG).cells["50|65"]["level"], 30)
         status = fand.read_json(self.path / "status.json")
         self.assertEqual((self.path / "status.json").stat().st_mode & 0o777, 0o644)
@@ -525,7 +539,12 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual((learning["cell"], learning["gpu_band"], learning["board_band"]), ("50|65", [50, 110], [65, 75]))
         self.assertEqual((learning["level"], learning["bad"], learning["added"]), (30, 0, [20, 10, 0]))
         self.assertEqual((learning["held"], learning["next_down_s"]), (False, 3600))
-        self.assertEqual(learning["cells"], state["cells"])
+        self.assertEqual((learning["estimate"], learning["proven"], learning["stream_h"], learning["evidence_drops"]),
+                         (15, None, 0, 1))
+        self.assertEqual((learning["target_h"], learning["confidence"], learning["inherited"]), (8, 0.9, 0))
+        self.assertEqual(learning["cells"], {"50|65": dict(
+            level=30, bad=0, clean_s=0, drops=1, last_drop=state["cells"]["50|65"]["last_drop"],
+            estimate=15, proven=None, stream_h=0, evidence_drops=1)})
         self.assertEqual(status["margins"], {"0": 0, "50": 10, "110": 0, "140": 0}, "kept for older panels")
         messages = [e["message"] for e in status["events"]]
         self.assertIn("USB drop boost", messages, "the tray matches this text exactly")
@@ -535,7 +554,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(len(report), 1)
         self.assertIn("cell=50|65 in_cell_s=0 drops=2 gpu_w=70 smoothed_gpu_w=70 cpu_w=20 board_c=70 "
                       "cpu_c=55 gpu_c=60 rpm=3000/3100/4000 floors=35/40/70 level=0->30 bad=0 "
-                      "target=55/50/70 profile=performance dimm_a_c=", report[0])
+                      "target=55/50/70 estimate=15 proven=- evidence=1/0h profile=performance dimm_a_c=", report[0])
         self.assertRegex(report[0], r" wifi_c=\S+ disk_mbps=\S+ net_mbps=\S+/\S+$")
         self.assertEqual(report[0].count("\n"), 0)
         self.assertFalse(self.actuator.receipt.exists())
@@ -560,11 +579,23 @@ class LifecycleTest(unittest.TestCase):
         sample = dict(cpu_w=20, gpu_w=70, gpu_c=60, cpu_c=55, board_c=70, profile="performance")
         self.live_loop([sample], dict(audio_active=False, devices=[], error=None))
         state = fand.read_json(self.path / "state.json")
-        self.assertEqual(state["version"], 2)
+        self.assertEqual(state["version"], 3)
         self.assertEqual({k: c["level"] for k, c in state["cells"].items()},
                          dict.fromkeys(("50|0", "50|55", "50|65", "50|75"), 25))
         self.assertFalse((self.path / "state.json.bad").exists())
         self.assertEqual(fand.read_json(self.path / "status.json")["floors"], dict(cpu=50, gpu=50, mid=70))
+        # A version 2 state (0.9 and 0.10) likewise: same level, its `bad` as evidence.
+        fand.atomic_write(self.path / "state.json", json.dumps(dict(version=2, table=CFG["table"], cells={
+            "50|65": dict(level=45, bad=30, clean_s=600, probe_n=0, probed=False, drops=2, last_drop=None)})))
+        self.live_loop([sample], dict(audio_active=False, devices=[], error=None))
+        state = fand.read_json(self.path / "state.json")
+        self.assertEqual((state["version"], state["cells"]), (3, {"50|65": dict(
+            level=45, clean_s=600, drops=2, last_drop=None, tally={"30": [0, 1], "45": [600, 0]})}))
+        self.assertFalse((self.path / "state.json.bad").exists())
+        status = fand.read_json(self.path / "status.json")
+        self.assertEqual(status["floors"], dict(cpu=60, gpu=60, mid=70))
+        learning = status["learning"]
+        self.assertEqual((learning["level"], learning["bad"], learning["held"]), (45, 30, True))
 
     def test_mode_restart_preserves_off_for_configured_owner(self):
         import pwd
@@ -934,18 +965,20 @@ class ReplayTest(unittest.TestCase):
         self.assertGreater(rows[40]["floors"]["mid"], rows[39]["floors"]["mid"] + 20,
                            "a missing GPU reading heads for the fallback")
         self.assertEqual(rows[-1]["cell"], "0|0")
-        self.assertEqual(set(last), {"learned"})
+        self.assertEqual(set(last), {"learned", "estimate"})
         cell = last["learned"]["cells"]["0|0"]
-        self.assertEqual((cell["level"], cell["bad"], cell["drops"]), (30, 0, 1))
+        self.assertEqual((cell["level"], cell["drops"], cell["tally"]["0"][1] > 0.99), (30, 1, True))
+        self.assertEqual(last["estimate"], {"0|0": dict(estimate=15, proven=None, stream_h=0, evidence_drops=1)})
 
 
 def cell_of(memory, key="0|0"):
-    c = memory.cells[key]
-    return c["level"], c["bad"]
+    """The cell's level and its breaking point."""
+    return memory.cells[key]["level"], memory.estimate(key)["estimate"]
 
 
 class LearningTest(unittest.TestCase):
-    """Auto mode's memory: situations (cells), an airflow level per cell, and how it rises and falls."""
+    """Auto mode's memory: situations (cells), an airflow level per cell, the evidence per level (clean
+    streaming time and drops) and how the level follows it."""
     W, CAP = DEFAULTS["noise_weights"], DEFAULTS["learn_cap"]
     ONE_ROW = dict(DEFAULTS, table=[{"min_gpu_w": 0, "floors": [0, 0, 0]}])
 
@@ -1003,7 +1036,7 @@ class LearningTest(unittest.TestCase):
 
     def test_leftover_airflow_is_not_clean_time(self):
         memory = fand.Memory(DEFAULTS)
-        memory.cells["0|0"] = dict(memory.BLANK, level=30)
+        memory.cells["0|0"] = fand.blank_cell(level=30)
         p = fand.Policy(DEFAULTS, memory)
         t, _ = self.run_clean(p, 0, 20, mode="preset:max")
         self.assertEqual(p.ramp.floors, (100, 100, 100))
@@ -1017,51 +1050,189 @@ class LearningTest(unittest.TestCase):
         before = memory.cells["0|0"]["clean_s"]
         p.step(t + 5000, 15, 20, active=True, traffic=True, board=50)
         self.assertEqual(memory.cells["0|0"]["clean_s"], before + 10)
+        self.assertEqual(list(memory.cells["0|0"]["tally"]), [30])
+        self.assertAlmostEqual(memory.cells["0|0"]["tally"][30][0], before + 10, delta=0.5)
 
-    def test_floor_above_bad_then_probe_with_backoff(self):
-        cfg = dict(CFG, clean_s=100, learn_probe_s=1000)
+    def test_holds_at_the_breaking_point_and_retries_when_the_evidence_fades(self):
+        cfg = dict(CFG, clean_s=100, learn_half_life_h=1)
         memory = fand.Memory(cfg)
-        memory.cells["0|0"] = dict(memory.BLANK, level=60, bad=15)
+        memory.cells["0|0"] = fand.blank_cell(level=60, tally={15: [0, 2]})
         p = fand.Policy(cfg, memory)
         t, _ = self.run_clean(p, 0, 110)
-        self.assertEqual(cell_of(memory), (45, 15))
+        self.assertEqual(cell_of(memory), (45, 30))
         t, _ = self.run_clean(p, t, 110)
-        self.assertEqual(cell_of(memory), (30, 15))
+        self.assertEqual(cell_of(memory), (30, 30))
         self.assertTrue(p.learning(t)["held"])
-        t, _ = self.run_clean(p, t, 900)
-        self.assertEqual(cell_of(memory), (30, 15), "never within one step of a level that dropped")
-        self.assertTrue(0 < p.learning(t)["next_down_s"] <= 100)
-        t, _ = self.run_clean(p, t, 110)
-        self.assertEqual(cell_of(memory), (15, 0), "after learn_probe_s it tries one step lower")
-        self.assertIn("learned 0|0: level 30 -> 15 (probe after 0 h clean)", memory.notes)
-        # The probe fails: back above it, and the next probe waits twice as long.
+        self.assertEqual(p.learning(t)["bad"], 15)
+        # Two drops must fade to 0.92 of one before level 15 counts as safe again: 1.12 half-lives.
+        wait = p.learning(t)["next_down_s"]
+        self.assertTrue(3600 < wait < 4000, wait)
+        t, _ = self.run_clean(p, t, wait - 200)
+        self.assertEqual(cell_of(memory), (30, 30), "no fixed timer: clean_s has passed 35 times over")
+        t, _ = self.run_clean(p, t, 300)
+        self.assertEqual(cell_of(memory), (15, 0), "the predicted wait was right to a minute or two")
+        self.assertIn("learned 0|0: level 30 -> 15 (retry after 1 h clean)", memory.notes)
+        # The retry fails: back up at once, and the drop is added to what is left of the old ones.
         t, event = self.run_clean(p, t, 4, drops=3)
         self.assertEqual(event, "USB drop boost")
-        self.assertEqual(cell_of(memory), (45, 15))
-        self.assertEqual(memory.cells["0|0"]["probe_n"], 1)
+        self.assertEqual(cell_of(memory), (45, 30))
+        self.assertTrue(1.85 < memory.cells["0|0"]["tally"][15][1] < 1.95)
         t, _ = self.run_clean(p, t, 200)
-        self.assertEqual(cell_of(memory), (30, 15))
-        t, _ = self.run_clean(p, t, 1500)
-        self.assertEqual(cell_of(memory), (30, 15))
-        t, _ = self.run_clean(p, t, 600)
-        self.assertEqual(cell_of(memory), (15, 0))
-        # This one holds: later probes clear `bad` and the level returns to zero.
-        t, _ = self.run_clean(p, t, 2100)
-        self.assertEqual(cell_of(memory), (0, None))
+        self.assertEqual(cell_of(memory), (30, 30))
+        # This time it holds: 15 after the wait, and a clean_s later the table's floors again.
+        t, _ = self.run_clean(p, t, p.learning(t)["next_down_s"] + 400)
+        self.assertEqual(cell_of(memory), (0, 0))
+        self.assertIn("learned 0|0: level 15 -> 0 (clean 2 min)", memory.notes)
         self.assertEqual(p.ramp.floors, (0, 0, 0))
-        before = dict(memory.cells["0|0"])
+        learning = p.learning(t)
+        self.assertEqual((learning["held"], learning["next_down_s"], learning["bad"]), (False, None, None))
+        before = memory.cells["0|0"]["level"], memory.cells["0|0"]["drops"]
         self.run_clean(p, t, 5000)
-        self.assertEqual(memory.cells["0|0"], before, "nothing left to count down")
-        self.assertEqual(fand.Memory(dict(cfg, learn_probe_s=1)).wait(dict(memory.BLANK, bad=0, probe_n=40)), 64,
-                         "the back-off stops doubling at 2^6")
+        self.assertEqual((memory.cells["0|0"]["level"], memory.cells["0|0"]["drops"]), before)
+
+
+    def test_gamma_functions_against_known_values(self):
+        # Exact forms: P(1/2, x) = erf(sqrt(x)), and for a whole a one minus a Poisson sum.
+        for x in (0.01, 0.3, 1.4, 1.6, 3, 12, 40):
+            self.assertAlmostEqual(fand.gamma_p(0.5, x), math.erf(math.sqrt(x)), places=11)
+            for a in (1, 2, 5, 30):
+                poisson = sum(math.exp(-x) * x ** k / math.factorial(k) for k in range(a))
+                self.assertAlmostEqual(fand.gamma_p(a, x), 1 - poisson, places=11)
+        self.assertEqual((fand.gamma_p(2, 0), fand.gamma_p(2, -1)), (0, 0))
+        # Quantiles: half the chi-square table value for 2a degrees of freedom.
+        for p, a, expected in ((0.9, 0.5, 1.352772), (0.9, 1, 2.302585), (0.9, 1.5, 3.125694), (0.5, 1, 0.693147),
+                               (0.5, 0.5, 0.227468), (0.95, 5, 9.153519), (0.1, 5, 2.432591), (0.99, 10, 18.783117)):
+            with self.subTest(p=p, a=a):
+                self.assertAlmostEqual(fand.gamma_quantile(p, a), expected, places=5)
+                self.assertAlmostEqual(fand.gamma_p(a, fand.gamma_quantile(p, a)), p, places=11)
+
+
+    def test_one_level_is_safe_when_clean_hours_outweigh_its_drops(self):
+        memory = fand.Memory(DEFAULTS)
+        def safe(drops, hours, prior=DEFAULTS["learn_prior_h"]):
+            return memory.safe(drops, hours * 3600, prior)
+        # 90 % sure of under one drop per 8 h. The 90 % point of Gamma(0.5 + drops) times 8 h is the
+        # time needed: 10.8 h without a drop, 25.0 h with one, 36.9 h with two. 24 h are given.
+        self.assertEqual([safe(0, 0), safe(0.9, 0), safe(0.93, 0), safe(1, 0)], [True, True, False, False])
+        self.assertEqual([safe(1, 0.9), safe(1, 1.1), safe(2, 12.8), safe(2, 13.1)], [False, True, False, True])
+        # "Proven" gives no benefit of the doubt.
+        self.assertEqual([safe(0, 10.7, 0), safe(0, 10.9, 0), safe(1, 24.9, 0), safe(1, 25.1, 0)],
+                         [False, True, False, True])
+        self.assertAlmostEqual(8 * fand.gamma_quantile(0.9, 2.5), 36.945, places=2)
+        strict = fand.Memory(dict(DEFAULTS, learn_target_h=4, learn_prior_h=12))
+        self.assertEqual([strict.safe(1, 0.4 * 3600, 12), strict.safe(1, 0.6 * 3600, 12)], [False, True])
+
+
+    def test_breaking_point_is_monotone_in_the_level(self):
+        hour = 3600
+        memory = fand.Memory(DEFAULTS)
+        def estimate(tally, level=0):
+            memory.cells = {"0|0": fand.blank_cell(level=level, tally={k: list(v) for k, v in tally.items()})}
+            memory.cache.clear()
+            found = memory.estimate("0|0")
+            return found["estimate"], found["proven"]
+        self.assertEqual(memory.estimate("0|0"), dict(estimate=0, proven=None, stream_h=0, evidence_drops=0))
+        self.assertEqual(estimate({0: [3 * hour, 0]}), (0, None))
+        self.assertEqual(estimate({0: [11 * hour, 0]}), (0, 0))
+        # One step above the highest level that dropped; untried levels above it count as fine.
+        burst = {0: [0, 1], 30: [0, 1], 90: [0, 1]}
+        self.assertEqual(estimate({**burst, 150: [5 * hour, 0]}), (105, None))
+        self.assertEqual(estimate({**burst, 150: [11 * hour, 0]}), (105, 150))
+        # An isolated drop is weighed against the clean time at that level...
+        self.assertEqual(estimate({0: [0, 1]}), (15, None))
+        self.assertEqual(estimate({0: [2 * hour, 1]}), (0, None))
+        self.assertEqual(estimate({0: [26 * hour, 1]}), (0, 0))
+        self.assertEqual(estimate({0: [26 * hour, 3]}), (0, None))
+        self.assertEqual(estimate({0: [26 * hour, 4]}), (15, None))
+        # ...and at the levels below it, which can only be worse: 60 is as safe as 45 has shown to be.
+        self.assertEqual(estimate({45: [20 * hour, 0], 60: [0, 2]}), (0, 45))
+        # Clean time above a level says nothing about it.
+        self.assertEqual(estimate({60: [0, 2], 75: [20 * hour, 0]}), (75, 75))
+        # A safe-looking level under a bad one does not make the bad one safe.
+        self.assertEqual(estimate({15: [2 * hour, 0], 30: [0, 3]}), (45, None))
+        # Every level below the breaking point is unsafe, whatever its own tally says.
+        self.assertEqual(estimate({15: [30 * hour, 0], 30: [0, 9], 60: [2 * hour, 1]}), (45, None))
+        # More drops never lower the estimate, more clean time never raises it.
+        for drops in range(8):
+            points = [estimate({30: [seconds * hour, drops]})[0] for seconds in (0, 5, 20, 50)]
+            self.assertEqual(points, sorted(points, reverse=True))
+            self.assertLessEqual(estimate({30: [20 * hour, drops]})[0], estimate({30: [20 * hour, drops + 1]})[0])
+
+
+    def test_evidence_fades_with_streaming_time_in_the_cell_only(self):
+        memory = fand.Memory(DEFAULTS)
+        memory.cells["0|0"] = fand.blank_cell(level=45, tally={30: [7200, 4]})
+        memory.cells["50|55"] = fand.blank_cell(level=45, tally={30: [7200, 4]})
+        for _ in range(40 * 360):
+            memory.clean("0|0", 10)
+        tally = memory.cells["0|0"]["tally"]
+        self.assertAlmostEqual(tally[30][0], 3600, delta=1)
+        self.assertAlmostEqual(tally[30][1], 2, places=3)
+        # The level's own time approaches half-life / ln 2 = 57.7 h however long it streams.
+        self.assertAlmostEqual(tally[45][0] / 3600, 40 / math.log(2) / 2, places=1)
+        self.assertEqual(memory.cells["50|55"]["tally"], {30: [7200, 4]},
+                         "a situation that does not occur keeps its evidence")
+        self.assertEqual((memory.cells["0|0"]["level"], memory.cells["0|0"]["clean_s"]), (45, 40 * 3600))
+        # Faded levels are forgotten; the current one settles at half-life / ln 2 hours.
+        fast = fand.Memory(dict(DEFAULTS, learn_half_life_h=1))
+        fast.cells["0|0"] = fand.blank_cell(level=45, tally={30: [7200, 4]})
+        for _ in range(60 * 360):
+            fast.clean("0|0", 10)
+        self.assertEqual(list(fast.cells["0|0"]["tally"]), [0])
+        self.assertAlmostEqual(fast.cells["0|0"]["tally"][0][0] / 3600, 1 / math.log(2), places=2)
+
+
+    def test_related_cells_share_evidence(self):
+        hour = 3600
+        memory = fand.Memory(DEFAULTS)
+        def cells(**tallies):
+            memory.cells = {key.replace("_", "|")[1:]: fand.blank_cell(tally=tally) for key, tally in tallies.items()}
+            memory.cache.clear()
+        # Clean hours with a hotter board at the same or less airflow count for the cooler cell too.
+        cells(c0_0={105: [0, 1]})
+        self.assertEqual(memory.estimate("0|0")["estimate"], 120)
+        cells(c0_0={105: [0, 1]}, c0_65={105: [2 * hour, 0]})
+        self.assertEqual(memory.estimate("0|0")["estimate"], 0)
+        cells(c0_0={105: [0, 1]}, c0_65={90: [2 * hour, 0]})
+        self.assertEqual(memory.estimate("0|0")["estimate"], 0)
+        cells(c0_0={105: [0, 1]}, c0_65={120: [2 * hour, 0]})
+        self.assertEqual(memory.estimate("0|0")["estimate"], 120, "more airflow there proves nothing here")
+        cells(c0_55={105: [0, 1]}, c0_0={105: [2 * hour, 0]}, c25_65={105: [2 * hour, 0]})
+        self.assertEqual(memory.estimate("0|55")["estimate"], 120, "nor do a cooler board or another GPU band")
+        cells(c0_0={105: [0, 1]}, c0_65={105: [20 * hour, 9]})
+        self.assertEqual(memory.estimate("0|0")["estimate"], 120, "the hotter cell's drops are not held against it")
+        # A hotter board never needs less: cooler cells' breaking points are the floor of hotter ones.
+        cells(c0_0={105: [0, 2]}, c0_55={30: [0, 2]}, c25_0={60: [0, 2]})
+        self.assertEqual([memory.level(k) for k in ("0|0", "0|55", "0|65", "0|75", "25|55", "50|0")],
+                         [0, 120, 120, 120, 75, 0])
+        self.assertEqual((memory.inherited("0|55"), memory.floor("0|55"), memory.wait("0|55")), (120, 120, None))
+        self.assertEqual(memory.estimate("0|55")["estimate"], 45, "its own estimate stays its own")
+        # A drop there raises that cell alone, and it comes back to the inherited floor, not below.
+        memory.rise("0|65", 0, 300)
+        self.assertEqual([memory.level(k) for k in ("0|0", "0|55", "0|65", "0|75")], [0, 120, 150, 135])
+        self.assertEqual(memory.cells["0|65"]["tally"], {120: [0, 1]})
+        for _ in range(12 * 360):
+            memory.clean("0|65", 10)
+        self.assertEqual((memory.level("0|65"), memory.estimate("0|65")["estimate"]), (120, 0))
+        self.assertEqual([n.split(": ")[1] for n in memory.notes],
+                         ["level 120 -> 150 (drops)", "level 150 -> 135 (clean 60 min)",
+                          "level 135 -> 120 (retry after 4 h clean)"])
 
     def test_first_boost_step_and_slow_repeat(self):
         p = fand.Policy(CFG)
         t, event = self.run_clean(p, 0, 4, drops=3)
-        self.assertEqual((event, cell_of(p.memory)), ("USB drop boost", (30, 0)))
+        self.assertEqual((event, cell_of(p.memory)), ("USB drop boost", (30, 15)))
         t, event = self.run_clean(p, 700, 4, drops=3)
-        self.assertEqual(cell_of(p.memory), (60, 30), "over ten minutes later: a single step")
+        self.assertEqual(cell_of(p.memory), (60, 45), "over ten minutes later: a single step")
+        self.assertEqual(p.memory.cells["0|0"]["tally"], {0: [0, 1], 30: [0, 1]})
         self.assertIsNotNone(p.memory.cells["0|0"]["last_drop"])
+        # A drop while the fans are still on their way up belongs to the airflow they had reached.
+        slow = fand.Policy(dict(CFG, max_up_step=5))
+        slow.memory.cells["0|0"] = fand.blank_cell(level=90)
+        t, event = self.run_clean(slow, 0, 4, drops=3)
+        self.assertEqual((event, slow.ramp.floors), ("USB drop boost", (10, 10, 10)))
+        self.assertEqual(slow.memory.cells["0|0"]["tally"], {15: [0, 1]})
+        self.assertEqual(cell_of(slow.memory), (120, 30))
         # Without the board reading the boost still happens, but nothing is learned.
         p = fand.Policy(CFG)
         t, event = self.run_clean(p, 0, 4, drops=3, board=None)
@@ -1070,28 +1241,73 @@ class LearningTest(unittest.TestCase):
 
     def test_memory_load_tolerates_anything(self):
         table = DEFAULTS["table"]
-        good = dict(level=45, bad=15, clean_s=1260.4, probe_n=1, drops=4, last_drop="2026-11-25T20:00:00+00:00")
-        raw = dict(version=2, table=table, cells={
+        good = dict(level=45, clean_s=1260.4, drops=4, last_drop="2026-11-25T20:00:00+00:00",
+                    tally={"30": [0, 2.5], "45": [1260.44, 0]})
+        raw = dict(version=3, table=table, cells={
             "0|0": good, "25|55": dict(level=30), "140|75": dict(level=7), "50|0": dict(level="30"),
-            "50|55": dict(level=30, bad=-5), "50|65": [30], "50|75": dict(level=30, clean_s=float("inf")),
-            "110|0": dict(level=30, extra=1), "110|55": dict(bad=15), "110|65": dict(level=True),
-            "999|0": dict(level=30), "junk": dict(level=30), "0|55": dict(level=305)})
+            "50|55": dict(level=30, tally={"35": [-1, 0]}), "50|65": [30],
+            "50|75": dict(level=30, clean_s=float("inf")),
+            "110|0": dict(level=30, extra=1), "110|55": dict(tally={"15": [0, 1]}), "110|65": dict(level=True),
+            "999|0": dict(level=30), "junk": dict(level=30), "0|55": dict(level=305),
+            "0|65": dict(tally={"7": [1, 1]}), "0|75": dict(tally={"15": [1]}), "25|0": dict(tally=[1]),
+            "25|65": dict(level=30, bad=15), "25|75": dict(tally={"15.0": [5, 0]}),
+            "140|0": dict(tally={"15": [True, 0]}),
+            "140|55": dict(tally={str(k): [9, 0] for k in range(0, 300, 5)}), "140|65": dict(drops=-1),
+            "110|75": dict(tally={"15": [0, 1e5]})})
         memory = fand.Memory.load(json.loads(json.dumps(raw).replace("Infinity", "1e999")), DEFAULTS)
-        self.assertFalse(memory.unreadable)
+        self.assertFalse(memory.unreadable or memory.urgent)
         self.assertEqual(set(memory.cells), {"0|0", "25|55", "110|55"})
-        self.assertEqual(memory.cells["0|0"], dict(good, probed=False))
-        self.assertEqual(memory.dump()["cells"]["0|0"]["clean_s"], 1260)
+        self.assertEqual(memory.cells["0|0"], dict(good, tally={30: [0, 2.5], 45: [1260.44, 0]}))
+        self.assertEqual(memory.dump()["cells"]["0|0"],
+                         dict(good, clean_s=1260, tally={"30": [0, 2.5], "45": [1260.4, 0]}))
         self.assertEqual(fand.Memory.load(memory.dump(), DEFAULTS).dump(), memory.dump())
-        self.assertEqual(memory.dump()["table"], table)
-        for junk in (None, [], [1], "x", 5, {}, {"version": 3}, {"version": "2"}, {"version": True},
-                     {"version": 2.0, "cells": {"0|0": good}}):
+        self.assertEqual((memory.dump()["version"], memory.dump()["table"]), (3, table))
+        for junk in (None, [], [1], "x", 5, {}, {"version": 4}, {"version": 1}, {"version": "3"}, {"version": True},
+                     {"version": 3.0, "cells": {"0|0": good}}):
             with self.subTest(junk=junk):
                 empty = fand.Memory.load(junk, DEFAULTS)
                 self.assertTrue(empty.unreadable)
                 self.assertEqual(empty.cells, {})
         for cells in (None, [], "0|0", 5):
-            partial = fand.Memory.load(dict(version=2, table="?", cells=cells), DEFAULTS)
+            partial = fand.Memory.load(dict(version=3, table="?", cells=cells), DEFAULTS)
             self.assertEqual((partial.unreadable, partial.cells), (False, {}))
+        # Bounded: at most twelve levels per cell, the ones with the most drops (then time) and the
+        # cell's own level; faded leftovers go first.
+        many = {str(5 * i): [100 + i, i % 3] for i in range(30)}
+        big = fand.Memory.load(dict(version=3, cells={"0|0": dict(level=0, tally=dict(many, **{"295": [0.4, 0.001]}))}),
+                               DEFAULTS).cells["0|0"]["tally"]
+        self.assertEqual(sorted(big), [0, 10, 25, 40, 55, 70, 85, 100, 115, 130, 140, 145])
+        text = json.dumps(fand.Memory.load(dict(version=3, cells={
+            key: dict(level=295, clean_s=1e9 - 1, drops=10 ** 9, last_drop="2026-11-25T20:00:00+00:00",
+                      tally={str(5 * i): [1e9 - 0.1, 1e4 - 0.0001] for i in range(40)})
+            for key in fand.Memory(DEFAULTS).keys()}), DEFAULTS).dump())
+        self.assertLess(len(text), 16000, "20 cells, 12 levels each")
+
+
+    def test_memory_migrates_version_2(self):
+        raw = dict(version=2, table=DEFAULTS["table"], cells={
+            "0|0": dict(level=120, bad=105, clean_s=5000, probe_n=1, probed=True, drops=4,
+                        last_drop="2026-11-25T20:00:00+00:00"),
+            "25|55": dict(level=30), "110|55": dict(bad=15), "50|0": dict(level=30, bad=-5),
+            "50|55": dict(level=30, tally={}), "50|65": dict(level=45, bad=30, probed="x"),
+            "140|0": dict(level=45, bad=30, clean_s=40), "140|55": dict(probe_n=-1)})
+        memory = fand.Memory.load(raw, DEFAULTS)
+        self.assertFalse(memory.unreadable)
+        self.assertTrue(memory.urgent, "rewritten in the new format at once")
+        self.assertEqual(set(memory.cells), {"0|0", "25|55", "110|55", "140|0"})
+        # The clean time stays at the level; `bad` becomes a drop there, plus one per failed probe.
+        self.assertEqual(memory.cells["0|0"], dict(level=120, clean_s=5000, drops=4, tally={120: [5000, 0], 105: [0, 2]},
+                                                   last_drop="2026-11-25T20:00:00+00:00"))
+        self.assertEqual(memory.cells["140|0"]["tally"], {45: [40, 0], 30: [0, 1]})
+        # Behaviour continues: the same level, held one step above `bad`, the level below tried later.
+        self.assertEqual([cell_of(memory, key) for key in ("0|0", "25|55", "110|55", "140|0")],
+                         [(120, 120), (30, 0), (0, 30), (45, 45)])
+        self.assertTrue(4 * 3600 < memory.wait("140|0") < 6 * 3600, "about 5 h after a first drop")
+        self.assertTrue(40 * 3600 < memory.wait("0|0") < 48 * 3600, "about 45 h after a failed probe")
+        self.assertEqual(memory.dump()["version"], 3)
+        again = fand.Memory.load(json.loads(json.dumps(memory.dump())), DEFAULTS)
+        self.assertEqual((again.dump(), again.urgent), (memory.dump(), False))
+        self.assertEqual(fand.Memory.load(dict(version=2, cells={}), DEFAULTS).urgent, False)
 
     def test_memory_migrates_old_margins(self):
         memory = fand.Memory.load({"margins": {"0": 0, "50": 5, "110": 2.5, "140": 20}}, DEFAULTS)
@@ -1100,7 +1316,7 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(len(levels), 12)
         self.assertEqual({levels[f"{g}|{b}"] for b in (0, 55, 65, 75) for g in (50,)}, {15})
         self.assertEqual((levels["110|0"], levels["140|75"]), (10, 60))
-        self.assertTrue(all(c["bad"] is None for c in memory.cells.values()))
+        self.assertTrue(all(c["tally"] == {} for c in memory.cells.values()))
         self.assertTrue(memory.urgent, "rewritten in the new format at once")
         # A one-row table: its margin covers every GPU band.
         one = fand.Memory.load({"margins": {"0": 10}}, self.ONE_ROW)
@@ -1120,11 +1336,11 @@ class LearningTest(unittest.TestCase):
         cfg = dict(DEFAULTS, table=new)
         memory = fand.Memory.load(raw, cfg)
         # 60 over 0/0/0 was 20/20/20: 10/10/30 needs 20 more for that. Its bad 10/10/10 is below the row.
-        self.assertEqual(cell_of(memory), (20, None))
+        self.assertEqual(cell_of(memory), (20, 0))
         self.assertEqual(memory.cells["0|0"]["clean_s"], 0)
-        self.assertEqual(cell_of(memory, "25|0"), (0, None), "5/5/5 is already covered")
-        self.assertEqual(cell_of(memory, "50|0"), (30, 0), "an unchanged row keeps its cell")
-        self.assertEqual(cell_of(memory, "140|0"), (0, None), "55/50/70 is below the new 80/80/80")
+        self.assertEqual(cell_of(memory, "25|0"), (0, 0), "5/5/5 is already covered")
+        self.assertEqual(cell_of(memory, "50|0"), (30, 15), "an unchanged row keeps its cell")
+        self.assertEqual(cell_of(memory, "140|0"), (0, 0), "55/50/70 is below the new 80/80/80")
         self.assertTrue(memory.urgent)
         for key, c in fand.Memory.load(raw, dict(DEFAULTS, table=old)).cells.items():
             want = fand.spread(fand.row_for(old, float(key.split("|")[0]))["floors"], c["level"], self.W, self.CAP)
@@ -1137,6 +1353,12 @@ class LearningTest(unittest.TestCase):
         level = cell_of(lower, "140|0")[0]
         self.assertEqual(fand.spread((35, 40, 70), level, self.W, self.CAP), (90, 90, 80))
         self.assertLess(fand.spread((35, 40, 70), level - 5, self.W, self.CAP)[2], 80, "and it is the smallest")
+        # The evidence moves with the floors: clean time to the level that gives at least the old
+        # floors, drops to the highest level that gives no more; drops below the new row are dropped.
+        tallied = fand.Memory.load(dict(version=3, table=old, cells={"0|0": dict(
+            level=60, clean_s=700, tally={"30": [100, 3], "60": [900, 0], "105": [50, 1]})}), cfg).cells["0|0"]
+        self.assertEqual(tallied, fand.blank_cell(level=20, tally={0: [100, 0], 20: [900, 0], 55: [50, 1]}))
+        self.assertEqual(fand.spread((0, 0, 0), 105, self.W, self.CAP), fand.spread((10, 10, 30), 55, self.W, self.CAP))
 
     def test_drop_report_has_every_field(self):
         p = fand.Policy(CFG)
@@ -1153,7 +1375,8 @@ class LearningTest(unittest.TestCase):
             fand.drop_report(values, board, p.last_boost, io),
             "drop conditions: cell=0|0 in_cell_s=1242 drops=12 gpu_w=18.2 smoothed_gpu_w=18.2 cpu_w=31 "
             "board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/- floors=0/0/0 level=0->30 bad=0 "
-            "target=10/10/10 profile=performance dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=- "
+            "target=10/10/10 estimate=15 proven=- evidence=1/0h profile=performance "
+            "dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=- "
             "disk_mbps=nvme0n1:812/3,nvme1n1:0/- net_mbps=1.2/0.3")
         report = fand.drop_report({}, {}, p.last_boost)
         self.assertIn("profile=- ", report)
@@ -1161,57 +1384,153 @@ class LearningTest(unittest.TestCase):
         # Still one "key=value" per space-separated field.
         self.assertTrue(all("=" in field for field in report.removeprefix("drop conditions: ").split(" ")))
 
-    def plant(self, policy, start, seconds, limit=110, gpu=15, board=50, audio_from=0):
-        """A fake chipset: packets drop while the three floors together are under `limit`."""
+    def plant(self, policy, start, seconds, limit=110, gpu=15, board=50, audio_from=0, step=2, log=None):
+        """A fake chipset: packets drop while the three floors together are under `limit`. `log`
+        collects the boost times. Long runs sample every 10 s (`step`) to stay quick."""
         boosts = dropped = 0
-        for t in range(start, start + seconds, 2):
+        for t in range(start, start + seconds, step):
             active = t >= audio_from
             drops = 40 if active and sum(policy.ramp.floors) < limit else 0
             _, event = policy.step(t, gpu, 20, active=active, traffic=active, drops=drops, board=board)
             boosts += event is not None
             dropped += bool(drops)
+            if event and log is not None:
+                log.append(t)
         return boosts, dropped
 
     def test_scenario_2026_11_25_desktop_drops_stop_and_stay_stopped(self):
-        # Desktop use, cool board, a table that asks for nothing: the old rules added at most 20 points
-        # per fan and were back at zero after 2.5 clean hours, so the crackle returned every evening.
+        # Desktop use, cool board, a table that asks for nothing: the rules before 0.9 added at most 20
+        # points per fan and were back at zero after 2.5 clean hours, so the crackle returned every evening.
         p = fand.Policy(self.ONE_ROW)
         boosts, dropped = self.plant(p, 0, 600)
-        self.assertTrue(1 <= boosts <= 5, boosts)
+        self.assertEqual(boosts, 3, "0 -> 30 -> 90 -> 150")
         self.assertLess(dropped, 12)
-        level, bad = cell_of(p.memory)
-        self.assertGreaterEqual(bad, 90)
+        self.assertEqual(cell_of(p.memory), (150, 105), "the highest level that dropped was 90")
         self.assertGreaterEqual(sum(p.ramp.floors), 110)
         self.assertEqual(self.plant(p, 600, 9000), (0, 0), "2.5 clean hours")
-        level, bad = cell_of(p.memory)
-        self.assertGreaterEqual(bad, 90)
-        self.assertGreaterEqual(level, bad + 15)
-        self.assertLess(level, 150, "it did step down, slowly")
-        # The following day of streaming: it finds the edge once and then only probes it rarely.
-        boosts, dropped = self.plant(p, 9600, 86400)
-        self.assertLessEqual(boosts, 3)
-        self.assertLessEqual(dropped, 6)
-        level, bad = cell_of(p.memory)
-        self.assertEqual((level, bad), (120, 105), "one step above the level that dropped")
+        self.assertEqual(cell_of(p.memory), (120, 105), "it stepped down hourly, and is not at zero again")
+        # The following day of streaming: it finds the edge once (105 drops), tries it once more about
+        # five hours later and then holds one step above it.
+        log = []
+        boosts, dropped = self.plant(p, 9600, 86400, log=log)
+        self.assertEqual((boosts, [round(t / 3600, 1) for t in log]), (2, [3.0, 7.8]))
+        self.assertLessEqual(dropped, 4)
+        self.assertEqual(cell_of(p.memory), (120, 120), "one step above the level that dropped")
+        estimate = p.memory.estimate("0|0")
+        self.assertEqual(estimate["proven"], 120, "and by now clean hours alone show that 120 is safe")
+        self.assertTrue(18 < estimate["stream_h"] < 24 and 3.0 < estimate["evidence_drops"] < 3.6, estimate)
+        self.assertTrue(20 * 3600 < p.memory.wait("0|0") < 30 * 3600, "the next try of 105 is a day of audio away")
         self.memory = p.memory
 
     def test_scenario_2026_11_30_restart_keeps_what_was_learned(self):
         self.test_scenario_2026_11_25_desktop_drops_stop_and_stay_stopped()
         state = json.loads(json.dumps(self.memory.dump()))
+        self.assertEqual(sorted(map(int, state["cells"]["0|0"]["tally"])), [0, 30, 90, 105, 120, 135, 150])
         # The restarted service also has the full table: the cell keeps its floors.
         memory = fand.Memory.load(state, DEFAULTS)
         p = fand.Policy(DEFAULTS, memory)
         self.assertEqual(self.plant(p, 0, 3600, audio_from=10), (0, 0), "an hour without a drop")
         self.assertEqual(p.ramp.floors, fand.spread((0, 0, 0), 120, self.W, self.CAP))
-        self.assertEqual(cell_of(memory), (120, 105))
+        self.assertEqual(cell_of(memory), (120, 120))
         self.assertGreater(memory.cells["0|0"]["clean_s"], state["cells"]["0|0"]["clean_s"] + 3500,
                            "clean time carries over a restart")
+        self.assertGreater(memory.cells["0|0"]["tally"][120][0], state["cells"]["0|0"]["tally"]["120"][0] + 2000)
         # A heavy game is another situation: the table's floors, nothing added.
         heavy = fand.Policy(DEFAULTS, fand.Memory.load(state, DEFAULTS))
         for t in range(0, 600, 2):
             floors, _ = heavy.step(t, 150, 40, active=True, traffic=True, board=80)
         self.assertEqual((heavy.cell, floors), ("140|75", (80, 80, 80)))
-        self.assertEqual(list(heavy.memory.cells), ["0|0"])
+        self.assertEqual(cell_of(heavy.memory, "140|75"), (0, 0))
+
+    def test_scenario_isolated_drop_after_many_clean_hours(self):
+        hour = 3600
+        p = fand.Policy(self.ONE_ROW)
+        self.assertEqual(self.plant(p, 0, 40 * hour, limit=0, step=10), (0, 0))
+        self.assertEqual(self.plant(p, 40 * hour, 4, limit=999)[0], 1)
+        self.assertEqual(cell_of(p.memory), (30, 0), "up at once, but one drop in 40 h does not make level 0 bad")
+        self.assertEqual(self.plant(p, 40 * hour + 4, 2 * hour + 300, limit=0, step=10), (0, 0))
+        self.assertEqual((cell_of(p.memory), p.ramp.floors), ((0, 0), (0, 0, 0)), "back in two hours: 30 -> 15 -> 0")
+        # The same at a learned level: the cell holds 120 above a 105 that dropped twice.
+        p = fand.Policy(self.ONE_ROW)
+        self.plant(p, 0, 30 * hour, step=10)
+        self.assertEqual(cell_of(p.memory), (120, 120))
+        self.assertEqual(self.plant(p, 30 * hour, 4, limit=999)[0], 1)
+        self.assertEqual(cell_of(p.memory), (150, 120))
+        self.assertEqual(self.plant(p, 30 * hour + 4, 2 * hour + 300, step=10), (0, 0))
+        self.assertEqual(cell_of(p.memory), (120, 120))
+
+    def test_scenario_a_bad_level_is_retried_less_and_less_often(self):
+        # 105 points always drop. It is tried at 3 h (first time down), 4.7 h later, then about every
+        # 42 h: each failure adds a drop, and what is left of them must fade to under one before the
+        # next try. Fading also bounds the wait at about one half-life, a fifth of the target drop rate.
+        hour = 3600
+        p = fand.Policy(self.ONE_ROW)
+        log = []
+        boosts, _ = self.plant(p, 0, 200 * hour, step=10, log=log)
+        tries = [t for t in log if t > 600]
+        self.assertEqual(len(tries), 6)
+        for at, expected in zip(tries, (3.0, 7.8, 50.2, 92.6, 135.1, 177.5)):
+            self.assertAlmostEqual(at / hour, expected, delta=0.1)
+        self.assertEqual(boosts, 3 + len(tries), "each try costs one boost")
+        gaps = [(b - a) / hour for a, b in zip(tries, tries[1:])]
+        self.assertTrue(all(b > a - 0.1 for a, b in zip(gaps, gaps[1:])), gaps)
+        self.assertTrue(4 < gaps[0] < 6 and all(41 < gap < 44 for gap in gaps[1:]), gaps)
+        self.assertEqual(cell_of(p.memory), (120, 120), "one step above it")
+        self.assertEqual(p.memory.cells["0|0"]["drops"], 9)
+        tally = p.memory.cells["0|0"]["tally"]
+        self.assertTrue(all(tally[level][1] < 0.04 for level in (0, 30, 90)), "the first burst has faded away")
+        self.assertTrue(0.92 < tally[105][1] < 1.93 and tally[120][0] > 50 * hour, tally)
+
+    def test_scenario_conditions_improve(self):
+        # The threshold falls from 110 to 40 points. Nothing shows it until the next try of 105, at
+        # most one retry interval (42 h) away; then the level comes down by a step per clean hour.
+        hour = 3600
+        p = fand.Policy(self.ONE_ROW)
+        self.plant(p, 0, 60 * hour, step=10)
+        self.assertEqual(cell_of(p.memory), (120, 120))
+        t = 60 * hour
+        while p.memory.cells["0|0"]["level"] > 45:
+            self.assertEqual(self.plant(p, t, hour, limit=40, step=10), (0, 0))
+            t += hour
+        self.assertEqual((t - 60 * hour) // hour, 37, "here 33 h to the try, 4 h for the steps; never over 47 h")
+        # 30 is below the new threshold: found once, tried again later, and 45 holds.
+        log = []
+        boosts, _ = self.plant(p, t, 30 * hour, limit=40, step=10, log=log)
+        self.assertEqual(len(log), 2)
+        for at, expected in zip(log, (37.7, 52.2)):
+            self.assertAlmostEqual(at / hour - 60, expected, delta=0.1)
+        self.assertEqual(cell_of(p.memory), (45, 45))
+
+    def test_scenario_conditions_get_worse(self):
+        hour = 3600
+        p = fand.Policy(self.ONE_ROW)
+        self.plant(p, 0, 20 * hour, step=10)
+        self.assertEqual(cell_of(p.memory), (120, 120))
+        boosts, dropped = self.plant(p, 20 * hour, 120, limit=170)
+        self.assertEqual((boosts, p.memory.cells["0|0"]["level"]), (2, 210), "120 -> 150 -> 210 within seconds")
+        self.assertLess(dropped, 8)
+        self.assertGreaterEqual(sum(p.ramp.floors), 170)
+        boosts, _ = self.plant(p, 20 * hour + 120, 12 * hour, limit=170, step=10)
+        self.assertEqual((boosts, cell_of(p.memory)), (2, (180, 180)), "and it settles one step above the new edge")
+
+    def test_scenario_hotter_board_starts_from_the_cooler_cells_level(self):
+        hour = 3600
+        memory = fand.Memory(self.ONE_ROW)
+        memory.cells["0|0"] = fand.blank_cell(level=120, tally={105: [0, 2], 120: [20 * hour, 0]})
+        p = fand.Policy(self.ONE_ROW, memory)
+        self.assertEqual(self.plant(p, 0, 2 * hour, board=60, audio_from=20), (0, 0), "no drop to learn it again")
+        self.assertEqual((p.cell, p.ramp.floors), ("0|55", fand.spread((0, 0, 0), 120, self.W, self.CAP)))
+        learning = p.learning(2 * hour)
+        self.assertEqual((learning["level"], learning["inherited"], learning["estimate"], learning["next_down_s"]),
+                         (120, 120, 120, None))
+        self.assertEqual((learning["held"], learning["bad"], learning["cells"]["0|55"]["estimate"]), (True, 105, 0))
+        own = memory.cells["0|55"]
+        self.assertEqual((own["level"], list(own["tally"])), (0, [120]), "nothing of its own but clean time at 120")
+        # Other GPU bands and cooler boards inherit nothing.
+        self.assertEqual([memory.level(k) for k in ("0|65", "0|75", "25|0", "25|55")], [120, 120, 0, 0])
+        memory.cells = {"0|55": memory.cells["0|0"]}
+        memory.cache.clear()
+        self.assertEqual([memory.level(k) for k in ("0|0", "0|55", "0|65")], [0, 120, 120])
 
 
 class ReviewFixesTest(unittest.TestCase):
