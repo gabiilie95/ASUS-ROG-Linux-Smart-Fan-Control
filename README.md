@@ -1035,6 +1035,12 @@ Releasing:
 3. Set `VERSION` on main to the next development version (`0.3.0-dev`), so checkouts installed
    from main stay older than the next release.
 
+Release candidates follow the same steps with `VERSION` set to `0.3.0-rc1`, the tag `v0.3.0-rc1`
+published as a GitHub pre-release, and `VERSION` set back to `0.3.0-dev` afterwards. The updater
+never offers or installs an `-rcN` tag, so only people who install it from a checkout get it, and
+the panel then shows `0.3.0-rc1`. An RC sorts after `-dev` and before `0.3.0`, so the final
+release is offered over it.
+
 **Monitor** tab: a live stall monitor (`ui/stall_monitor.py`; plays silence on the internal sound
 device while on, so the internal speakers cannot play other sound; chart of stalls/s with the board
 sensor temperature), the [USB audio driver fix](#usb-audio-driver-fix-playback_urb_fixup) card, and an

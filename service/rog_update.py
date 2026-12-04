@@ -36,21 +36,27 @@ MAX_TARBALL = 64 << 20
 MAX_UNPACKED = 64 << 20             # a release is about 2 MB unpacked
 MAX_MEMBERS = 5000
 TAG_RE = re.compile(r"v(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
-VERSION_RE = re.compile(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})(-dev)?")
+VERSION_RE = re.compile(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-(dev|rc([1-9]\d{0,2})))?")
 REQUIRED = ("VERSION", "service/install.sh", "service/rog_fand.py", "service/rog_update.py", "ui/rog-panel-qt.py")
 # The lists of installed files in a release's own service/install.sh (see installed_files).
 FILE_LIST_RE = re.compile(r"^(panel_files|service_files)=\(([^()]*)\)", re.M)
 
 
 def version_key(text):
-    """'0.2.0' -> (0, 2, 0, 1). A '-dev' build sorts before its release. None if not a version."""
+    """'0.2.0' -> (0, 2, 0, 2, 0). A '-dev' build sorts before that version's release candidates
+    ('-rc1', '-rc2' ...), and they sort before the release, so it is offered over all of them.
+    None if not a version."""
     m = VERSION_RE.fullmatch((text or "").strip())
-    return None if not m else (int(m[1]), int(m[2]), int(m[3]), 0 if m[4] else 1)
+    if not m:
+        return None
+    stage = (0, 0) if m[4] == "dev" else (1, int(m[5])) if m[4] else (2, 0)
+    return (int(m[1]), int(m[2]), int(m[3])) + stage
 
 
 def tag_key(tag):
+    """Only release tags: an RC tag ('v0.2.0-rc1') is never offered or installed by the updater."""
     m = TAG_RE.fullmatch(tag or "")
-    return None if not m else (int(m[1]), int(m[2]), int(m[3]), 1)
+    return None if not m else (int(m[1]), int(m[2]), int(m[3]), 2, 0)
 
 
 def installed_version(path=None):
