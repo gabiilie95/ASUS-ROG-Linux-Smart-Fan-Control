@@ -238,6 +238,12 @@ class SensorHistory:
         self.low, self.high, self.info = {}, {}, {}
 
     def add(self, t, readings):
+        """Record one scan. A sensor missing from it (unplugged, driver gone) no longer has a
+        current value: its last one must not stay on screen as if it were live. Its history and
+        its lowest and highest stay."""
+        seen = {r["id"] for r in readings}
+        for rid in [rid for rid in self.info if rid not in seen]:
+            del self.info[rid]
         for r in readings:
             rid, value = r["id"], r["value"]
             self.info[rid] = r

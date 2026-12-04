@@ -131,6 +131,24 @@ def io_summary(io):
     return dict(disk_mbps=disks or "-", net_mbps=f"{show(io.get('net_rx_mbps'))}/{show(io.get('net_tx_mbps'))}")
 
 
+class Suspend:
+    """Notice a suspend that ended since the last call. CLOCK_BOOTTIME keeps counting while the
+    laptop sleeps and CLOCK_MONOTONIC (the loop's clock, and usbmon's) does not, so the difference
+    between the two grows by the time slept."""
+    def __init__(self, clock=time.clock_gettime):
+        self.clock = clock
+        self.offset = None
+
+    def resumed(self):
+        """Seconds slept since the previous call, or 0. Less than a second is clock jitter."""
+        try:
+            offset = self.clock(time.CLOCK_BOOTTIME) - self.clock(time.CLOCK_MONOTONIC)
+        except OSError:
+            return 0
+        previous, self.offset = self.offset, offset
+        return offset - previous if previous is not None and offset - previous >= 1 else 0
+
+
 class Rapl:
     def __init__(self):
         self.zone = next((p for p in Path("/sys/class/powercap").glob("intel-rapl:*")
@@ -205,6 +223,10 @@ class Sensors:
         self.rapl = Rapl()
         self.gpu = Nvidia()
 
+    def resume(self):
+        """After a suspend the energy counter may have restarted: take a new baseline."""
+        self.rapl.previous = None
+
     def sample(self, now):
         gpu_w, gpu_c = self.gpu.sample(now)
         values = dict(cpu_w=self.rapl.watts(now), gpu_w=gpu_w, gpu_c=gpu_c,
@@ -237,7 +259,9 @@ def parse_usbmon(line):
         if kind != "Zo":
             return None
         ts, bus, dev, nd = map(int, (parts[1], bus, dev, parts[5]))
-        if nd <= 0:
+        # Only URBs that completed normally. One cancelled when the stream stops or the device is
+        # unplugged (-2, -108 ...) carries -18 in every descriptor without any stall behind it.
+        if nd <= 0 or parts[4].split(":")[0] != "0":
             return None
         bad = []
         for i in range(min(nd, 5)):
@@ -255,6 +279,9 @@ def parse_usbmon(line):
 # stream that is just starting often misses its first slots without any chipset stall.
 STREAM_GAP_US = 2_000_000
 WARMUP_US = 1_000_000
+# The text interface prints only the low 12 bits of the seconds: the timestamp starts over every
+# 4096 s (about 68 minutes), in the middle of a stream.
+TS_WRAP_US = 4096 * 1_000_000
 
 
 class UsbCounts:
@@ -265,16 +292,28 @@ class UsbCounts:
         self.last_bad = {}
         self.last_ts = {}
         self.stream_start = {}
+        self.seen_at = {}
+        self.raw_ts = None
+        self.wrapped = 0
         self.active_at = -math.inf
 
     def add(self, packet, now):
         device, ts, count, skipped = packet
+        # Undo the 4096 s wrap, so a stream that plays across it is not taken for a new one (whose
+        # first second of skips would be discounted as warm-up). Events arrive in time order; a
+        # timestamp half a period behind the previous one can only be the wrap.
+        if self.raw_ts is not None and ts < self.raw_ts - TS_WRAP_US // 2:
+            self.wrapped += TS_WRAP_US
+        self.raw_ts = ts
+        ts += self.wrapped
         last = self.last_ts.get(device)
-        # A long gap, or a timestamp far behind the last one (the 32-bit counter wrapped), starts a
-        # new stream.
-        if last is None or ts - last > STREAM_GAP_US or ts < last - STREAM_GAP_US:
+        # A long gap starts a new stream. The caller's clock also decides: after silence of a whole
+        # number of wraps, or a suspend, the timestamps alone can look continuous.
+        if (last is None or abs(ts - last) > STREAM_GAP_US
+                or now - self.seen_at[device] > STREAM_GAP_US / 1e6):
             self.stream_start[device] = ts
         self.last_ts[device] = ts
+        self.seen_at[device] = now
         row = self.interval[device]
         row[0] += count
         row[1] += skipped
@@ -286,6 +325,11 @@ class UsbCounts:
                 row[2] += 1
             self.last_bad[device] = ts
         self.active_at = now
+
+    def resume(self):
+        """After a suspend: every stream starts again, and stall grouping with it."""
+        self.last_ts.clear()
+        self.last_bad.clear()
 
     def take(self):
         """Return and reset this interval's counts and warm-up skips."""
@@ -303,6 +347,9 @@ def usb_names():
     return names
 
 
+MAX_TOTALS = 16
+
+
 class UsbMonitor:
     def __init__(self, stop):
         self.stop = stop
@@ -311,12 +358,24 @@ class UsbMonitor:
         self.error = "usbmon requires root" if os.geteuid() else "usbmon starting"
         self.names = {}
         self.refresh_at = 0
-        self.thread = threading.Thread(target=self.run, daemon=True, name="usbmon")
+        self.thread = None
+        self.started = False
+        self.totals = {}          # per device since the service started: packets, skipped, warm-up
         self.sample_at = time.monotonic()
 
     def start(self):
         if os.geteuid() == 0:
+            self.started = True
+            self.thread = threading.Thread(target=self.run, daemon=True, name="usbmon")
             self.thread.start()
+
+    def resume(self):
+        with self.lock:
+            self.counts.resume()
+
+    def join(self, timeout):
+        if self.thread is not None and self.thread.is_alive():
+            self.thread.join(timeout)
 
     def run(self):
         while not self.stop.is_set():
@@ -353,6 +412,14 @@ class UsbMonitor:
                 self.stop.wait(10)
 
     def snapshot(self, now):
+        # run() survives every I/O error; anything else that ends the reader would otherwise leave
+        # the service reporting silent, clean audio for good.
+        if self.started and not self.thread.is_alive() and not self.stop.is_set():
+            with self.lock:
+                self.error = "usbmon reader stopped; restarting"
+            self.start()
+            return dict(audio_active=False, devices=[], error="usbmon reader stopped; restarting",
+                        totals=self.total_rows())
         with self.lock:
             counts, warmup = self.counts.take()
             active = now - self.counts.active_at <= 5
@@ -365,8 +432,22 @@ class UsbMonitor:
         devices = []
         for (bus, dev), (packets, skipped, events) in sorted(counts.items()):
             path, name = self.names.get((bus, dev), (None, None))
+            total = self.totals.pop((bus, dev), None) or dict(bus=bus, dev=dev, packets=0, skipped=0,
+                                                              warmup_skipped=0)
+            total.update(path=path, name=name, packets=total["packets"] + packets,
+                         skipped=total["skipped"] + skipped,
+                         warmup_skipped=total["warmup_skipped"] + warmup.get((bus, dev), 0))
+            self.totals[bus, dev] = total      # re-inserted: the most recently active come last
             devices.append(dict(bus=bus, dev=dev, path=path, name=name, packets=packets,
                                 skipped=skipped, warmup_skipped=warmup.get((bus, dev), 0),
                                 events=events, drops_per_s=round(skipped/elapsed, 2),
                                 events_per_s=round(events/elapsed, 2)))
-        return dict(audio_active=active and error is None, devices=devices, error=error)
+        while len(self.totals) > MAX_TOTALS:       # replugged devices get new numbers
+            del self.totals[next(iter(self.totals))]
+        return dict(audio_active=active and error is None, devices=devices, error=error,
+                    totals=self.total_rows())
+
+    def total_rows(self):
+        """Counts per device since the service started, so a reader that missed a sample (each
+        `devices` entry covers one interval only) can still account for every packet."""
+        return [dict(row) for _, row in sorted(self.totals.items())]

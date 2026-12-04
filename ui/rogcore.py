@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Shared logic for the ROG G18 settings panels (web and Qt): readers, presets, validation, whitelisted actions. Standard library only."""
-import glob, json, os, re, subprocess, threading, time
+"""Shared logic for the ROG G18 settings panel and the calibration tools: readers, presets, validation, whitelisted actions. Standard library only."""
+import glob, json, os, re, stat, subprocess, time
 import math
 from datetime import datetime
 from pathlib import Path
 import tempfile
-import os as _os
 # The laptop's own sound chip is ALSA card "PCH"; its number changes between boots
 # (it was card 0 until 2026-11-16, then card 1), so look it up instead of assuming card 0.
-HDA_LABEL = ("snd_hda_intel:" + _os.path.basename(_os.readlink("/proc/asound/PCH"))
-             if _os.path.islink("/proc/asound/PCH") else None)
+HDA_LABEL = ("snd_hda_intel:" + os.path.basename(os.readlink("/proc/asound/PCH"))
+             if os.path.islink("/proc/asound/PCH") else None)
 
 UI = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(UI)
 TOOLS = os.path.join(ROOT, "tools")
 SETUP = os.path.join(ROOT, "root-tests", "setup-cool-performance.sh")
+CPU_CAP_HELPER = os.path.join(ROOT, "root-tests", "cpu_cap_profiles.py")    # run by SETUP, as root
 USB_DROP = os.path.join(ROOT, "root-tests", "usb-drop-count.sh")
 STALL_STATUS = "/proc/asound/PCH/pcm0p/sub0/status"
 PSTATE = "/sys/devices/system/cpu/intel_pstate"
@@ -53,7 +53,8 @@ PROFILES = ("performance", "balanced", "quiet")
 FAN_RON = "/etc/asusd/fan_curves.ron"
 FAND_PROGRAM = Path(ROOT) / "service" / "rog_fand.py"
 PRESET_FILE = os.path.join(UI, "custom-presets.json")
-if (Path(ROOT) / "rog_fand.py").is_file():  # Installed layout beside the root-owned service.
+INSTALLED = (Path(ROOT) / "rog_fand.py").is_file()   # installed layout beside the root-owned service
+if INSTALLED:
     FAND_PROGRAM = Path(ROOT) / "rog_fand.py"
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     PRESET_FILE = str(config_home / "rog-settings-panel" / "custom-presets.json")
@@ -116,14 +117,22 @@ def read_stored_curves():
         return None
 
 def load_custom_presets():
+    """{name: {fan: [[temp, pwm] x 8]}} from the presets file. An entry that is not three valid
+    curves (edited by hand, cut short, a fan missing) is skipped, so the editor never meets one."""
     try:
         with open(PRESET_FILE) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except FileNotFoundError:
+    except (OSError, ValueError):
         return {}
-    except Exception:
-        return {}
+    out = {}
+    for name, curves in (d.items() if isinstance(d, dict) else ()):
+        try:
+            good = validate_curves(curves)
+        except ValueError:
+            continue
+        if NAME_RE.fullmatch(name):
+            out[name] = {f: [list(p) for p in good[f]] for f in FANS}
+    return out
 
 def store_custom_presets(d):
     Path(PRESET_FILE).parent.mkdir(parents=True, exist_ok=True)
@@ -279,7 +288,22 @@ def status():
             "stored_curves": cached("ron", 5, read_stored_curves)}
 
 # ---- actions -------------------------------------------------------------------------------
-busy = threading.Lock()
+BASH, PYTHON = "/usr/bin/bash", "/usr/bin/python3"      # absolute: pkexec must not search PATH
+PASSWORD_NOTE = "A system password dialog will appear."
+
+
+def root_script(*paths):
+    """The note for a script pkexec runs as root (and the helpers it runs). The installed copies
+    must be root-owned (nobody else can swap one between the password dialog and the run); a
+    checkout cannot be, so say so."""
+    if not INSTALLED:
+        return PASSWORD_NOTE + " It runs the script from this checkout as root, not a root-owned installed copy."
+    for path in paths:
+        if not root_owned(path):
+            raise ValueError("%s is not a root-owned file, so it is not run as root. Reinstall the panel "
+                             "(service/install.sh install)." % path)
+    return PASSWORD_NOTE
+
 
 def build_action(name, body):
     """Return (argv, timeout, note) or raise ValueError. Only whitelisted commands exist."""
@@ -290,7 +314,7 @@ def build_action(name, body):
         reason = curve_lock("performance")      # the preset scripts write Performance
         if reason:
             raise ValueError(reason)
-        return ["bash", os.path.join(TOOLS, PRESETS[p][0])], 30, None
+        return [BASH, os.path.join(TOOLS, PRESETS[p][0])], 30, None
     if name == "fan-curve":
         prof, fan = body.get("profile"), body.get("fan")
         if not isinstance(prof, str) or prof not in PROFILES:
@@ -308,29 +332,22 @@ def build_action(name, body):
         v = body.get("value")
         if v not in ("on", "off"):
             raise ValueError("value must be on or off")
-        return ["bash", os.path.join(TOOLS, "jellyfin-software-ui.sh"), v], 30, "Applies at Jellyfin's next start (not restarted)."
+        return [BASH, os.path.join(TOOLS, "jellyfin-software-ui.sh"), v], 30, "Applies at Jellyfin's next start (not restarted)."
     if name == "cpu-cap":
         c = body.get("cap")
         if isinstance(c, bool) or not isinstance(c, int) or not 40 <= c <= 100:
             raise ValueError("cap must be an integer from 40 to 100")
-        return ["pkexec", "env", "CAP=%d" % c, "bash", SETUP], 180, "A system password dialog will appear."
+        # The cap is an argument: pkexec clears the environment, and `env` would be one more PATH lookup.
+        return ["pkexec", BASH, SETUP, "install", str(c)], 180, root_script(SETUP, CPU_CAP_HELPER)
     if name == "cpu-undo":
-        return ["pkexec", "bash", SETUP, "undo"], 180, "A system password dialog will appear."
+        return ["pkexec", BASH, SETUP, "undo"], 180, root_script(SETUP)
     if name == "stall-test":
-        return ["python3", "-I", os.path.join(TOOLS, "stall-counter.py"), "10", "panel"], 40, None
+        return [PYTHON, "-I", os.path.join(TOOLS, "stall-counter.py"), "10", "panel"], 40, None
     if name == "usb-drop-check":
-        return ["pkexec", "bash", USB_DROP, "10"], 90, "A system password dialog will appear. Percent and counts are estimates (usbmon's text interface shows only the first 5 packets of each URB)."
+        return ["pkexec", BASH, USB_DROP, "10"], 90, root_script(USB_DROP) + (
+            " Percent and counts are estimates (usbmon's text interface shows only the first 5 packets of each URB).")
     raise ValueError("unknown action")
 
-def execute_all(cmds, timeout):
-    outs = []
-    for argv in cmds:
-        r = execute("fan-curve", argv, timeout)
-        outs.append(r.get("output", ""))
-        if not r["ok"]:
-            r["output"] = "\n".join(o for o in outs if o)
-            return r
-    return {"ok": True, "returncode": 0, "output": "\n".join(o for o in outs if o) or "Applied."}
 
 def preset_action(name, body):
     if name == "save-preset":
@@ -352,25 +369,21 @@ def preset_action(name, body):
     store_custom_presets(d)
     return {"ok": True, "output": "Deleted preset '%s'." % pn}
 
-def execute(name, argv, timeout):
+
+def action_refusal(name, argv):
+    """A last check right before a built action runs: why it must not, or None."""
     if name == "fan-preset" or (name == "fan-curve" and "performance" in argv):
-        reason = manual_fan_problem()
-        if reason:
-            return {"ok": False, "output": reason}
+        return manual_fan_problem()
+    if name == "stall-test" and sound_device_busy():
+        return "internal sound device busy"
+    return None
+
+
+def action_result(name, code, output):
+    """The result of a finished action; a stall test also carries its rate."""
+    res = {"ok": code == 0, "returncode": code, "output": output}
     if name == "stall-test":
-        st = rd(STALL_STATUS)
-        if st is not None and "RUNNING" in st:
-            return {"ok": False, "output": "internal sound device busy"}
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=ROOT)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "output": "timed out after %d s" % timeout}
-    except Exception as e:
-        return {"ok": False, "output": str(e)}
-    out = ((r.stdout or "") + (r.stderr or "")).strip()
-    res = {"ok": r.returncode == 0, "returncode": r.returncode, "output": out}
-    if name == "stall-test":
-        for line in out.splitlines():
+        for line in output.splitlines():
             m = re.search(r"DMA/FIFO errors ~(\d+) \(([\d.]+)/s\)", line)
             if m:
                 res["stalls_per_s"] = float(m.group(2))
@@ -458,6 +471,12 @@ FAND_UNIT = Path("/etc/systemd/system/rog-fand.service")
 FAND_MODES = {"auto": "Automatic", "off": "Off · base curve", "preset:light": "Light",
               "preset:heavy": "Heavy", "preset:max": "Maximum"}
 last_mode_request = None     # (mode, monotonic time) of this panel's latest request
+# What the service itself accepts (service/rog_fand.py; ui/test_contract.py compares them). Reading
+# its status must not be stricter than this, or a valid service shows as "Unreadable".
+MAX_LEVEL = 300                                         # learned airflow: three fans at 100
+TABLE_MAX_W = 1000                                      # highest GPU threshold of a table row
+EDGE_LIMITS = {"gpu_w": (1, 1000), "board_c": (20, 110)}   # learning band edges
+MAX_EDGES = 8
 
 
 def validate_fand_sample(s):
@@ -499,7 +518,7 @@ def validate_fand_sample(s):
     if learning is not None:
         def points(v, optional=False):
             metric(v)
-            if (v is None and not optional) or (v is not None and not 0 <= v <= 300):
+            if (v is None and not optional) or (v is not None and not 0 <= v <= MAX_LEVEL):
                 raise ValueError("Invalid learned airflow")
         def evidence(entry):
             # Services since 0.11: the breaking point, the level clean hours prove, and the tallies.
@@ -527,9 +546,13 @@ def validate_fand_sample(s):
             metric(high)
             if low is None:
                 raise ValueError("Invalid learned airflow")
-        for values in learning.get("edges", {}).values():
+        for key, values in learning.get("edges", {}).items():
+            low, high = EDGE_LIMITS.get(key, (0, TABLE_MAX_W))
+            if not isinstance(values, list) or len(values) > MAX_EDGES:
+                raise ValueError("Invalid learning band edges")
             for v in values:
-                points(v)
+                if type(v) not in (int, float) or not math.isfinite(v) or not low <= v <= high:
+                    raise ValueError("Invalid learning band edge")
         for key, cell in learning["cells"].items():
             if not all(math.isfinite(float(part)) for part in key.split("|")) or key.count("|") != 1:
                 raise ValueError("Invalid learned airflow")
@@ -549,27 +572,51 @@ def validate_fand_sample(s):
     if not isinstance(s["unavailable"], list) or not all(isinstance(x, str) for x in s["unavailable"]):
         raise ValueError("Invalid sensor status")
     if "table" in s:
-        table_rows(s["table"])
+        table_rows(s["table"])      # any length: only tables the panel writes are capped (check_model)
     return stamp.timestamp()
 
 
-def fan_service():
+def fan_service_detail():
+    """(state, sample or None, reason or None). The reason says why the status is Stale or
+    Unreadable, for the Overview; the sample is only given while it is fresh."""
     try:
         s = json.loads((FAND_RUN / "status.json").read_text())
         stamp = validate_fand_sample(s)
-        if not -5 <= time.time() - stamp <= 8:
-            return "Stale", None
-        return ("Dry run" if s["dry_run"] else "Running"), s
+        age = time.time() - stamp
+        if not -5 <= age <= 8:
+            return "Stale", None, ("the last sample is %.0f s old" % age if age > 0 else
+                                   "the last sample is dated %.0f s ahead of this clock" % -age)
+        return ("Dry run" if s["dry_run"] else "Running"), s, None
     except FileNotFoundError:
-        return ("Stopped" if FAND_UNIT.exists() else "Not installed"), None
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        return "Unreadable", None
+        return ("Stopped" if FAND_UNIT.exists() else "Not installed"), None, None
+    except json.JSONDecodeError:
+        return "Unreadable", None, "status.json is not valid JSON"
+    except KeyError as e:
+        return "Unreadable", None, "status.json has no %s field" % (e.args[0] if e.args else "expected")
+    except ValueError as e:
+        return "Unreadable", None, str(e) or "status.json holds an invalid value"
+    except OSError as e:
+        return "Unreadable", None, e.strerror or str(e)
+    except (TypeError, AttributeError, OverflowError):
+        return "Unreadable", None, "status.json does not have the expected shape"
 
 
-def request_fan_mode(mode):
+def fan_service():
+    return fan_service_detail()[:2]
+
+
+def pending_restore(s):
+    """Profiles whose own curves the service still has to hand back (services that report it)."""
+    names = (s or {}).get("pending_restore")
+    return [p for p in names if isinstance(p, str)] if isinstance(names, list) else []
+
+
+def request_fan_mode(mode, need_fresh=True):
+    """Publish a mode for the service to read at its next sample. `need_fresh` False also writes
+    while the status is not fresh (giving a borrowed mode back must not wait for the service)."""
     if mode not in FAND_MODES:
         raise ValueError("Unknown fan mode")
-    if fan_service()[0] != "Running":
+    if need_fresh and fan_service()[0] != "Running":
         raise ValueError("A fresh service sample is needed to change mode")
     directory = FAND_RUN / "control"
     with tempfile.NamedTemporaryFile(dir=directory, mode="w", delete=False) as out:
@@ -625,7 +672,6 @@ def root_owned(path):
         st = os.stat(path, follow_symlinks=False)
     except OSError:
         return False
-    import stat
     return stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
 
 
@@ -660,44 +706,85 @@ def performance_protected(s):
     return "performance" in s.get("profiles", ["performance"])
 
 
-def manual_fan_problem(holding_lease=False):
-    state, s = fan_service()
+def off_released(state, s, holding_lease=False):
+    """Whether the running service is in Off and has handed the fans over: it reports Off with its
+    base curve applied (or the caller holds the lease), and the mode file still says Off."""
+    if state != "Running" or not s or s.get("mode") != "off" or s.get("invalid_mode"):
+        return False
+    if not (s.get("applied") or holding_lease):
+        return False
+    path = FAND_RUN / "control/mode" if (FAND_RUN / "control").is_dir() else FAND_RUN / "mode"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            return os.read(fd, 64) in (b"off", b"off\n")
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+SERVICE_UNKNOWN = {
+    "Stale": "The fan service has stopped updating its status, so the panel cannot tell whether it still "
+             "writes the fan curves. Wait for a fresh sample, or check the rog-fand journal.",
+    "Unreadable": "The panel cannot read the fan service's status, so it cannot tell whether the service "
+                  "still writes the fan curves. The Overview says what is wrong with the status.",
+}
+
+
+def manual_fan_problem(holding_lease=False, state=None, s=None):
+    """Why setting the Performance fans by hand would fight the fan service now, or None."""
+    if state is None:
+        state, s = fan_service()
     if state in ("Not installed", "Stopped", "Dry run"):
         return None
-    if s and s["mode"] == "off" and not s.get("invalid_mode") and (s.get("applied") or holding_lease):
-        path = FAND_RUN / "control/mode" if (FAND_RUN / "control").is_dir() else FAND_RUN / "mode"
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            try:
-                if os.read(fd, 64) in (b"off", b"off\n"):
-                    return None
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
+    if state in SERVICE_UNKNOWN:
+        return SERVICE_UNKNOWN[state]
+    if off_released(state, s, holding_lease):
+        return None
     return "Set the fan service to Off on the Overview and wait for the base curve first."
 
 
 def curve_lock(profile, state=None, s=None, calibrating=False):
     """Why the panel must not apply curves to `profile` now, or None. The fan service writes the
     Performance curve itself (its base curve raised to the floors), so an edit there would soon be
-    replaced; Balanced and Quiet are raised only while their floors are above 0 and handed back
-    afterwards. A calibration run owns every curve until it has restored them."""
+    replaced, except in Off, where it writes the base curve once and then leaves the curve alone.
+    Balanced and Quiet are raised only while their floors are above 0 and handed back afterwards.
+    A calibration run owns every curve until it has restored them."""
     if state is None:
         state, s = fan_service()
     if calibrating or (s or {}).get("manual_control"):
         return "A calibration run owns the fans. Edit curves after it finishes and restores them."
-    if state != "Running" or not s or profile not in s.get("profiles", ["performance"]):
+    if profile == "performance" and state in SERVICE_UNKNOWN:
+        return SERVICE_UNKNOWN[state]
+    if state != "Running" or not s:
+        return None
+    name = profile.capitalize()
+    active = (s.get("sensors") or {}).get("profile") == profile
+    raising = active and s.get("applied") and any(s.get("floors", {}).values())
+    if profile != "performance" and profile in pending_restore(s) and not raising:
+        # The service keeps this profile's own curves until the profile is active again; a curve
+        # applied now would be overwritten by that restore.
+        if active:
+            return "The fan service is handing the %s curves back. Apply again in a moment." % name
+        return "Switch to %s once so the fan service can hand its curves back, then apply." % name
+    if profile not in s.get("profiles", ["performance"]):
         return None
     if profile == "performance":
+        if off_released(state, s):
+            return None
         return ("The fan service manages the Performance curve: it writes its own base curve and raises it "
                 "to the fan floors, so a curve applied here would soon be replaced. Calibrate on the Overview "
-                "to change how fast the fans run under load. Balanced and Quiet stay editable.")
-    if ((s.get("sensors") or {}).get("profile") == profile and s.get("applied")
-            and any(s.get("floors", {}).values())):
+                "to change how fast the fans run under load, or set the fan service to Off to try a curve by "
+                "hand. Balanced and Quiet stay editable.")
+    if raising:
         return ("The fan service is raising the %s curve right now. It gives your curve back when the floors "
-                "return to 0; apply changes then." % profile.capitalize())
+                "return to 0; apply changes then." % name)
     return None
+
+
+OFF_CURVE_NOTE = ("The fan service is Off, so a Performance curve applied here stays only until the service "
+                  "leaves Off, restarts, the laptop sleeps or the profile changes; then it writes its own curve again.")
 
 
 HEAVY_STEPS = "cpu=100,gpu=100,mid=100;cpu=80,gpu=80,mid=80;mid=100;cpu=70,gpu=70,mid=70"
@@ -769,17 +856,20 @@ FAND_INSTALLED = Path("/usr/local/lib/rog-fand/rog_fand.py")   # the root-owned 
 MAX_TABLE_ROWS = 16
 
 
-def table_rows(table):
+def table_rows(table, max_rows=None):
     """A GPU-power table as the service accepts it: rows of min_gpu_w (from 0 W, rising) and three
-    floors (cpu, gpu, mid %). Raises ValueError; returns plain dicts."""
-    if not isinstance(table, list) or not 1 <= len(table) <= MAX_TABLE_ROWS:
-        raise ValueError("A fan table needs 1 to %d rows" % MAX_TABLE_ROWS)
+    floors (cpu, gpu, mid %). Raises ValueError; returns plain dicts. The service does not limit
+    the number of rows (config.json may hold any), so only `max_rows` does."""
+    if not isinstance(table, list) or not table:
+        raise ValueError("A fan table needs at least one row")
+    if max_rows is not None and len(table) > max_rows:
+        raise ValueError("A fan table needs 1 to %d rows" % max_rows)
     rows, last = [], None
     for row in table:
         if not isinstance(row, dict):
             raise ValueError("Each table row must be an object")
         watts, floors = row.get("min_gpu_w"), row.get("floors")
-        if (type(watts) not in (int, float) or not math.isfinite(watts) or not 0 <= watts <= 1000
+        if (type(watts) not in (int, float) or not math.isfinite(watts) or not 0 <= watts <= TABLE_MAX_W
                 or (watts != 0 if last is None else watts <= last)):
             raise ValueError("GPU thresholds must start at 0 W and rise")
         if (not isinstance(floors, list) or len(floors) != 3
@@ -791,19 +881,22 @@ def table_rows(table):
 
 
 def check_model(table):
-    """The stricter form the panel writes: whole numbers only and no other keys."""
-    rows = table_rows(table)
+    """The stricter form the panel writes: at most MAX_TABLE_ROWS rows, whole numbers only and no
+    other keys."""
+    rows = table_rows(table, MAX_TABLE_ROWS)
     if any(set(r) != {"min_gpu_w", "floors"} for r in table) or any(
             type(r["min_gpu_w"]) is not int or any(type(v) is not int for v in r["floors"]) for r in rows):
         raise ValueError("A model table holds whole watts and whole percentages only")
     return rows
 
 
-def current_table():
+def current_table(s=False):
     """(rows or None, where they come from) for the table the service uses now. A running service
-    from 0.4.0 reports it; otherwise /etc/rog-fand/model.json when present, else the installed
-    default (which the root-only config.json may override)."""
-    s = fan_service()[1]
+    from 0.4.0 reports it (`s`: its sample if the caller has one, None to skip it); otherwise
+    /etc/rog-fand/model.json when present, else the installed default (which the root-only
+    config.json may override)."""
+    if s is False:
+        s = fan_service()[1]
     if s is not None and "table" in s:
         return table_rows(s["table"]), "reported by the fan service"
     try:
@@ -865,7 +958,7 @@ def usbaudio_command(action, device, phase_s=None):
 
 def calibration_state(path=None):
     """None while no auto-tune model is installed, else {"preset": "quick"/"full"/None (written by
-    an older panel), "written": aware datetime or None, "rows": n}, or {"error": text}."""
+    an older panel), "written": aware datetime or None, "rows": n, "table": rows}, or {"error": text}."""
     path = Path(path) if path else FAND_ETC / "model.json"
     try:
         model = json.loads(path.read_text())
@@ -879,7 +972,8 @@ def calibration_state(path=None):
     except (TypeError, ValueError):
         written = None
     preset = model.get("preset")
-    return {"preset": preset if preset in AUTOTUNE_PRESETS else None, "written": written, "rows": len(rows)}
+    return {"preset": preset if preset in AUTOTUNE_PRESETS else None, "written": written, "rows": len(rows),
+            "table": rows}
 
 
 def calibration_args(preset, seconds, custom, output, mic=None):

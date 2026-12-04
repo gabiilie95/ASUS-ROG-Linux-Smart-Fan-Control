@@ -101,9 +101,9 @@ class SteppingTest(unittest.TestCase):
             self.assertEqual(rungs, list(range(len(at.LADDER) - 1, len(at.LADDER) - 1 - len(rungs), -1)))
             self.assertEqual([s["stalled"] for s in steps], [True] * (len(steps) - 1) + [False])
         self.assertEqual(table, [{"min_gpu_w": 0, "floors": [0, 0, 0]},
-                                 {"min_gpu_w": 35, "floors": [35, 40, 70]},
-                                 {"min_gpu_w": 75, "floors": [60, 60, 70]},
-                                 {"min_gpu_w": 115, "floors": [75, 75, 75]}])
+                                 {"min_gpu_w": 40, "floors": [35, 40, 70]},
+                                 {"min_gpu_w": 80, "floors": [60, 60, 70]},
+                                 {"min_gpu_w": 120, "floors": [75, 75, 75]}])
         # The proposal is accepted by both the panel's writer check and the service itself.
         self.assertEqual(at.core.check_model(table), table)
         fand.validate_table(table)
@@ -286,7 +286,7 @@ class HeatSoakTest(unittest.TestCase):
                         "the heat soak at quiet floors finds the light-load stall")
         # Floors never fall as power rises: the heavy row keeps the light-load floors.
         self.assertEqual(table, [{"min_gpu_w": 0, "floors": [0, 0, 0]},
-                                 {"min_gpu_w": 35, "floors": r80["floors"]}])
+                                 {"min_gpu_w": 40, "floors": r80["floors"]}])
         self.assertTrue(40 <= m.clock / 60 <= 80, "the quick run's estimate (about 40-80 minutes)")
 
     def test_cooling_stalls_are_not_decided_early(self):
@@ -385,8 +385,8 @@ class QuieterMixTest(unittest.TestCase):
         # The table uses the chosen mixes. Floors still never fall as power rises, so the 160 W row
         # takes the higher of each fan from the 120 W mix and its own (never less airflow).
         self.assertEqual(table, [{"min_gpu_w": 0, "floors": [0, 0, 0]},
-                                 {"min_gpu_w": 35, "floors": [45, 50, 60]},
-                                 {"min_gpu_w": 115, "floors": [45, 50, 70]}])
+                                 {"min_gpu_w": 40, "floors": [45, 50, 60]},
+                                 {"min_gpu_w": 120, "floors": [45, 50, 70]}])
         fand.validate_table(table)
         # Every level starts again at the quietest floors.
         self.assertEqual([s["rung"] for s in t.steps if s["level"] == 3][0], len(at.LADDER) - 1)
@@ -478,6 +478,25 @@ class QuieterMixTest(unittest.TestCase):
         t.run()
         self.assertIsNone(t.steps[0]["disk_read_mbps"])
         self.assertTrue(t.csv.getvalue().splitlines()[0].endswith(",0,,,"))
+
+    def test_clean_without_the_ssd_load_is_not_called_clean(self):
+        # Review 2026-12: the reader pauses for a hot SSD; the step was judged "clean" all the same.
+        m = FakeMachine({0: 0, 80: 0})
+        m.override = lambda machine: dict(disk_read_mbps=120.0 if machine.level.gpu_w else 390.0)
+        events = []
+        t = tuner(m, "80:2:400,0:1:400", events=events)
+        t.run()
+        self.assertEqual([(s["io_target_mbps"], s["disk_read_mbps"], s["load_delivered"], s["stalled"])
+                          for s in t.steps], [(400.0, 390.0, True, False), (400.0, 120.0, False, False)])
+        self.assertEqual([r["load_delivered"] for r in t.results], [True, False])
+        results = [e["message"] for e in events if e["kind"] == "result"]
+        self.assertIn(" · clean · ", results[0])
+        self.assertIn("clean, but SSD load not delivered (120 of 400 MB/s)", results[1])
+        level = [e["message"] for e in events if e["kind"] == "level-result"]
+        self.assertNotIn("SSD load", level[0])
+        self.assertIn("judged without the full SSD load (400 MB/s asked)", level[1])
+        self.assertTrue(at.load_delivered(400, 200.0) and at.load_delivered(0, 0.0) and at.load_delivered(400, None))
+        self.assertFalse(at.load_delivered(400, 199.9))
 
     def test_switch_off(self):
         m = MiddleHeavyMachine({120: 270})
@@ -584,11 +603,25 @@ class SafetyTest(unittest.TestCase):
 
 
 class TableAndInputTest(unittest.TestCase):
-    def test_rows_merge_round_down_and_never_fall(self):
+    def test_rows_merge_start_above_the_measured_power_and_never_fall(self):
         results = [dict(gpu_w=79.7, floors=[0, 0, 40]), dict(gpu_w=39.2, floors=[0, 0, 50]),
                    dict(gpu_w=121.0, floors=[60, 60, 70])]
         self.assertEqual(at.build_table(results), [{"min_gpu_w": 0, "floors": [0, 0, 50]},
-                                                   {"min_gpu_w": 75, "floors": [60, 60, 70]}])
+                                                   {"min_gpu_w": 80, "floors": [60, 60, 70]}])
+
+    def test_idle_result_is_used_at_idle(self):
+        # Review 2026-12: idle measured at 18.3 W gave a second row from 15 W, so the real idle ran
+        # the next level's floors and the idle result was never used.
+        idle, light = [0, 0, 30], [35, 40, 70]
+        table = at.build_table([dict(gpu_w=18.3, floors=idle), dict(gpu_w=24.6, floors=light),
+                                dict(gpu_w=80.0, floors=[60, 60, 70])])
+        self.assertEqual(table, [{"min_gpu_w": 0, "floors": idle}, {"min_gpu_w": 20, "floors": light},
+                                 {"min_gpu_w": 25, "floors": [60, 60, 70]}])
+        self.assertEqual(fand.row_for(table, 18.3)["floors"], idle)
+        self.assertEqual(fand.row_for(table, 19.9)["floors"], idle)
+        fand.validate_table(table)
+        # A measurement on a boundary still gets the row above it: the power wanders around its mean.
+        self.assertEqual(at.build_table([dict(gpu_w=20.0, floors=idle), dict(gpu_w=80.0, floors=light)])[1]["min_gpu_w"], 25)
 
     def test_levels_and_ladder(self):
         self.assertEqual([lv.gpu_w for lv in at.parse_levels("160:4,40:2")], [40, 160])
@@ -651,6 +684,24 @@ class HardwareTest(unittest.TestCase):
             self.hw.poll_status()
         self.assertEqual(self.hw.drops, 5)          # a once, b only start-up skips, c
         self.assertEqual(self.hw.cpu_w, 33.0)
+
+    def test_usb_drops_survive_a_missed_status_sample(self):
+        # Review 2026-12: a block of more than 2 s lost a status sample and its drops. A service
+        # that reports running totals makes every sample carry them.
+        def status(t, skipped, warm=0, dev=12):
+            row = dict(bus=1, dev=dev, packets=16000, skipped=skipped, warmup_skipped=warm)
+            state, s = self.status(t, dict(packets=16000, skipped=0))
+            s["usb"]["totals"] = [row]
+            return state, s
+        self.service.side_effect = [status("a", 50, 5), status("b", 53, 5), status("b", 53, 5),
+                                    status("d", 60, 6),         # "c" (4 of these 7) was never read
+                                    status("e", 2),             # the service restarted
+                                    status("f", 2), status("g", 4, dev=13)]
+        seen = []
+        for _ in range(7):
+            self.hw.poll_status()
+            seen.append(self.hw.drops)
+        self.assertEqual(seen, [0, 3, 3, 9, 11, 11, 15], "what came before the run is not counted")
 
     def test_status_problems_stop_the_run(self):
         self.service.return_value = ("Stale", None)

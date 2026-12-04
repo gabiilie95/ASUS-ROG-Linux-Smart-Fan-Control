@@ -1,38 +1,39 @@
 #!/usr/bin/env python3
-"""Native Qt (PySide6) version of the ROG G18 settings panel. Same actions as rog-panel.py, no web server."""
+"""The ROG G18 settings panel (PySide6): the main window and its Status tab. The other tabs live in
+fan_auto (Overview), curve_editor (Fan curves), stall_monitor and usb_fix (Monitor), fan_calibration
+(Calibrate) and panel_settings (Settings)."""
 import argparse
 import atexit
-import collections
 import getpass
 import os
 import signal
-import subprocess
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import commands  # noqa: E402
 import rogcore as core  # noqa: E402
-from fan_auto import AutoTab, heading
-from fan_calibration import CalibrateTab
-from fan_tray import FanTray
-from panel_settings import PanelSettings, SettingsTab, Updater
-from usb_fix import UsbFixCard
+from curve_editor import FAN_LABELS, CurveEditor  # noqa: E402
+from fan_auto import WARN_CSS, AutoTab, heading, lock_note, note_label  # noqa: E402
+from fan_calibration import CalibrateTab  # noqa: E402
+from fan_tray import FanTray  # noqa: E402
+from mode_loan import ModeLoan  # noqa: E402
+from panel_settings import PanelSettings, SettingsTab, Updater  # noqa: E402
+from service_watch import ServiceWatcher  # noqa: E402
+from stall_monitor import StallMonitor  # noqa: E402
+from usb_fix import UsbFixCard  # noqa: E402
+from calibration_card import table_key  # noqa: E402
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, QPointF, QRectF  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPolygonF  # noqa: E402
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal  # noqa: E402
+from PySide6.QtGui import QColor, QIcon  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QComboBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QHeaderView, QSpinBox,
-    QSystemTrayIcon, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QSizePolicy)
+    QApplication, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow,
+    QPlainTextEdit, QPushButton, QScrollArea, QHeaderView, QSpinBox, QSystemTrayIcon, QTabWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-FAN_LABELS = (("cpu", "CPU"), ("gpu", "GPU"), ("mid", "Middle"))
-TMIN, TMAX = 30, 100
-WARN_CSS = "background-color:#b42318;color:white;font-weight:bold;border-radius:3px;padding:0 4px;"
-CURVE = QColor("#1f78d1")
-TEMP_LINE = QColor("#e08a00")
 GOOD = QColor("#2e9e4f")
-WINDOW_S = 300
+FAN_ACTIONS = ("fan-curve", "fan-preset", "stall-test")      # what a calibration run must not be crossed by
+PASSWORD_ACTIONS = ("cpu-cap", "cpu-undo", "usb-drop-check")  # each opens a password dialog
 
 
 def na(v):
@@ -43,33 +44,21 @@ def fmt(v, unit, digits=0):
     return "n/a" if v is None else ("%.*f" % (digits, v)) + unit
 
 
-def pct_of(pwm):
-    return round(pwm * 100 / 255)
-
-
-def pwm_of_pct(p):
-    return round(p * 100 / 100 * 255 / 100)
-
-
-# ---- worker threads --------------------------------------------------------------------------
+# ---- status poll on a worker thread --------------------------------------------------------------
 class Signals(QObject):
     done = Signal(object)
 
 
-class Job(QRunnable):
-    """Work done on a QThreadPool thread; the result comes back to the GUI thread through a Qt signal."""
-    def __init__(self):
+class StatusJob(QRunnable):
+    """core.status() reads sysfs and runs nvidia-smi (each with a short timeout), so it runs on a
+    pool thread; the result comes back to the GUI thread through a Qt signal."""
+    def __init__(self, sig):
         super().__init__()
         self.setAutoDelete(False)   # the window keeps the job (and its signal carrier) alive until done
+        self.sig = sig
 
     def start(self):
         QThreadPool.globalInstance().start(self)
-
-
-class StatusJob(Job):
-    def __init__(self, sig):
-        super().__init__()
-        self.sig = sig
 
     def run(self):
         try:
@@ -79,289 +68,11 @@ class StatusJob(Job):
         self.sig.done.emit(res)
 
 
-def format_result(j):
-    m = ""
-    if j.get("error"):
-        m += "Error: %s\n" % j["error"]
-    if j.get("stalls_per_s") is not None:
-        m += "Stalls per second: %s\n" % j["stalls_per_s"]
-    if j.get("output"):
-        m += j["output"] + "\n"
-    if j.get("note"):
-        m += "\n" + j["note"]
-    if not m:
-        m = "Done." if j.get("ok") else "Failed%s." % (" (exit code %s)" % j["returncode"] if j.get("returncode") is not None else "")
-    return m
-
-
-def run_one(name, body, dry_run):
-    """Same flow as the web handler: validate, whitelist, then run or only describe."""
-    if not core.busy.acquire(blocking=False):
-        return {"ok": False, "error": "another action is running"}
-    try:
-        if name in ("save-preset", "delete-preset"):
-            try:
-                return core.preset_action(name, body)
-            except ValueError as e:
-                return {"ok": False, "error": str(e)}
-            except OSError as e:
-                return {"ok": False, "error": "could not write presets: %s" % e}
-        try:
-            argv, timeout, note = core.build_action(name, body)
-        except ValueError as e:
-            return {"ok": False, "error": str(e)}
-        multi = bool(argv) and isinstance(argv[0], list)
-        if dry_run:
-            lines = [" ".join(a) for a in (argv if multi else [argv])]
-            res = {"ok": True, "dry_run": True, "command": argv,
-                   "output": "dry run, not executed:\n" + "\n".join(lines)}
-        else:
-            res = core.execute_all(argv, timeout) if multi else core.execute(name, argv, timeout)
-            core._cache.clear()
-        if note:
-            res["note"] = note
-        return res
-    finally:
-        core.busy.release()
-
-
-class ActionJob(Job):
-    def __init__(self, jobs, dry_run, sig):
-        super().__init__()
-        self.jobs, self.dry_run = jobs, dry_run
-        self.sig = sig
-
-    def run(self):
-        msg, ok = "", True
-        try:
-            for name, body, label in self.jobs:
-                j = run_one(name, body, self.dry_run)
-                msg += (label + ":\n" if label else "") + format_result(j) + "\n"
-                if j.get("ok") is False or j.get("error"):
-                    ok = False
-                    break
-        except Exception as e:
-            ok, msg = False, msg + "Action failed: %s" % e
-        self.sig.done.emit({"ok": ok, "text": msg.rstrip("\n")})
-
-
-# ---- curve chart -----------------------------------------------------------------------------
-class CurveWidget(QWidget):
-    dragged = Signal(int, float, float)   # point index, temperature C, speed %
-    PL, PR, PT, PB = 40, 10, 10, 40
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.points = []           # list of [temp, pct, pwm]
-        self._drag = None
-        self.setMinimumSize(300, 170)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setCursor(Qt.ArrowCursor)
-
-    def sizeHint(self):
-        from PySide6.QtCore import QSize
-        return QSize(400, 210)
-
-    def set_points(self, pts):
-        self.points = pts
-        self.update()
-
-    def _plot(self):
-        return QRectF(self.PL, self.PT, max(1, self.width() - self.PL - self.PR), max(1, self.height() - self.PT - self.PB))
-
-    def x_of(self, t):
-        r = self._plot()
-        return r.left() + (t - TMIN) / (TMAX - TMIN) * r.width()
-
-    def y_of(self, v):
-        r = self._plot()
-        return r.top() + (100 - v) / 100 * r.height()
-
-    def point_pos(self, i):
-        """Pixel position (float QPointF) of point i, in widget coordinates."""
-        return QPointF(self.x_of(self.points[i][0]), self.y_of(self.points[i][1]))
-
-    def value_at(self, x, y):
-        r = self._plot()
-        return TMIN + (x - r.left()) / r.width() * (TMAX - TMIN), 100 - (y - r.top()) / r.height() * 100
-
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        pal = self.palette()
-        r = self._plot()
-        p.fillRect(r, pal.base())
-        grid = QColor(pal.mid().color())
-        small = QFont(self.font())
-        small.setPointSizeF(max(7.0, small.pointSizeF() * 0.85))
-        p.setFont(small)
-        for v in range(0, 101, 25):
-            y = self.y_of(v)
-            pen = QPen(grid, 1, Qt.DashLine if v == 100 else Qt.SolidLine)
-            p.setPen(pen)
-            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            p.setPen(pal.windowText().color())
-            p.drawText(QRectF(0, y - 8, self.PL - 5, 16), Qt.AlignRight | Qt.AlignVCenter, "%d%%" % v)
-        for t in range(TMIN, TMAX + 1, 10):
-            x = self.x_of(t)
-            p.setPen(QPen(grid, 1))
-            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
-            p.setPen(pal.windowText().color())
-            p.drawText(QRectF(x - 20, r.bottom() + 2, 40, 14), Qt.AlignCenter, str(t))
-        p.drawText(QRectF(r.left(), r.bottom() + 18, r.width(), 14), Qt.AlignRight | Qt.AlignVCenter, "temperature (C)")
-        p.setPen(QPen(grid, 1))
-        p.drawRect(r)
-        if self.points:
-            poly = QPolygonF([QPointF(self.x_of(q[0]), self.y_of(q[1])) for q in self.points])
-            p.setPen(QPen(CURVE, 2))
-            p.drawPolyline(poly)
-            for i, q in enumerate(self.points):
-                p.setPen(QPen(pal.base().color(), 2))
-                p.setBrush(CURVE.lighter(130) if i == self._drag else CURVE)
-                p.drawEllipse(QPointF(self.x_of(q[0]), self.y_of(q[1])), 6, 6)
-        p.end()
-
-    def _hit(self, pos):
-        best, bd = None, 14 * 14
-        for i in range(len(self.points)):
-            c = self.point_pos(i)
-            d = (c.x() - pos.x()) ** 2 + (c.y() - pos.y()) ** 2
-            if d <= bd:
-                best, bd = i, d
-        return best
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._drag = self._hit(e.position())
-            if self._drag is not None:
-                self.setCursor(Qt.ClosedHandCursor)
-                self.update()
-
-    def mouseMoveEvent(self, e):
-        if self._drag is not None:
-            t, v = self.value_at(e.position().x(), e.position().y())
-            self.dragged.emit(self._drag, t, v)
-        else:
-            self.setCursor(Qt.OpenHandCursor if self._hit(e.position()) is not None else Qt.ArrowCursor)
-
-    def mouseReleaseEvent(self, _e):
-        self._drag = None
-        self.setCursor(Qt.ArrowCursor)
-        self.update()
-
-
-class UsbJob(Job):
-    """Runs the root USB drop check (pkexec) off the GUI thread and parses its USBDROP lines."""
-    def __init__(self, dry_run, sig):
-        super().__init__()
-        self.dry_run = dry_run
-        self.sig = sig
-
-    def run(self):
-        try:
-            j = run_one("usb-drop-check", {}, self.dry_run)
-            res = {"ok": bool(j.get("ok")), "text": format_result(j), "parsed": None}
-            if not self.dry_run:
-                p = core.parse_usbdrop(j.get("output", ""))
-                good = j.get("returncode") == 0 and (p["devices"] or p["none"]) and not p["error"]
-                res["parsed"] = p if good else None
-                res["ok"] = bool(good)
-                if not good:
-                    res["text"] = "USB drop check failed%s.\nRaw output:\n%s" % (
-                        " (%s)" % p["error"] if p["error"] else "", format_result(j))
-        except Exception as e:
-            res = {"ok": False, "text": "USB drop check failed: %s" % e, "parsed": None}
-        self.sig.done.emit(res)
-
-
-class MonitorChart(QWidget):
-    """Rolling chart: stalls/s (left axis) and board sensor temperature (right axis)."""
-    PL, PR, PT, PB = 44, 48, 10, 40
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.samples = []      # list of (age-ordered) (stalls, board_c or None)
-        self.setMinimumSize(500, 150)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    def set_samples(self, samples):
-        self.samples = list(samples)
-        self.update()
-
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        pal = self.palette()
-        r = QRectF(self.PL, self.PT, max(1, self.width() - self.PL - self.PR), max(1, self.height() - self.PT - self.PB))
-        p.fillRect(r, pal.base())
-        grid = QColor(pal.mid().color())
-        small = QFont(self.font())
-        small.setPointSizeF(max(7.0, small.pointSizeF() * 0.85))
-        p.setFont(small)
-        smax = max([s for s, _ in self.samples] + [1.0])
-        temps = [t for _, t in self.samples if t is not None]
-        tlo, thi = (min(temps) - 2, max(temps) + 2) if temps else (60.0, 90.0)
-        if thi - tlo < 10:
-            thi = tlo + 10
-        for k in range(5):
-            y = r.top() + r.height() * k / 4
-            p.setPen(QPen(grid, 1))
-            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            p.setPen(pal.windowText().color())
-            p.drawText(QRectF(0, y - 8, self.PL - 5, 16), Qt.AlignRight | Qt.AlignVCenter, "%.1f" % (smax * (1 - k / 4)))
-            p.setPen(TEMP_LINE)
-            p.drawText(QRectF(r.right() + 5, y - 8, self.PR - 5, 16), Qt.AlignLeft | Qt.AlignVCenter, "%.0f" % (thi - (thi - tlo) * k / 4))
-        p.setPen(pal.windowText().color())
-        for m in range(0, 6):
-            x = r.left() + r.width() * m / 5
-            p.setPen(QPen(grid, 1))
-            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
-            p.setPen(pal.windowText().color())
-            lab = "now" if m == 5 else "-%d min" % (5 - m)
-            p.drawText(QRectF(x - 25, r.bottom() + 2, 50, 14), Qt.AlignCenter, lab)
-        p.drawText(QRectF(0, r.bottom() + 18, self.PL + 80, 14), Qt.AlignLeft, "stalls/s (left axis)")
-        p.setPen(TEMP_LINE)
-        p.drawText(QRectF(r.right() - 200, r.bottom() + 18, 200 + self.PR, 14), Qt.AlignRight, "board sensor C (right axis)")
-        p.setPen(QPen(grid, 1))
-        p.drawRect(r)
-        n = len(self.samples)
-        if n:
-            def x_of(i):
-                return r.right() - (n - 1 - i) * r.width() / WINDOW_S
-            line = QPolygonF([QPointF(x_of(i), r.bottom() - s / smax * r.height()) for i, (s, _) in enumerate(self.samples)])
-            tl = QPolygonF([QPointF(x_of(i), r.bottom() - (t - tlo) / (thi - tlo) * r.height())
-                            for i, (_, t) in enumerate(self.samples) if t is not None])
-            p.setPen(QPen(TEMP_LINE, 2))
-            p.drawPolyline(tl)
-            p.setPen(QPen(CURVE, 2))
-            p.drawPolyline(line)
-        p.end()
-
-
 # ---- main window -----------------------------------------------------------------------------
 def card(title):
     g = QGroupBox(title)
     form = QVBoxLayout(g)
     return g, form
-
-
-def lock_note():
-    """A visible reason why some controls are locked (hidden while nothing is)."""
-    l = QLabel("")
-    l.setWordWrap(True)
-    # Qt draws a lone border-left only after "border: 0" gives every edge a style.
-    l.setStyleSheet("border: 0; border-left: 3px solid #388ab9; padding: 4px 8px;")
-    l.hide()
-    return l
-
-
-def note_label(text):
-    l = QLabel(text)
-    l.setWordWrap(True)
-    f = l.font()
-    f.setItalic(True)
-    l.setFont(f)
-    return l
 
 
 def app_icon():
@@ -379,6 +90,7 @@ class MainWindow(QMainWindow):
         self.tray = None
         self.tray_allowed = False    # main() sets this when the desktop has a system tray
         self.quitting = False
+        self.stopped = False
         self.refreshing = False
         self.acting = False
         self.action_buttons = []
@@ -387,22 +99,30 @@ class MainWindow(QMainWindow):
         self.cap_set = False
         self.preset_buttons = {}
         self.preset_built = False
-        # editor state
-        self.stored = None
-        self.ed = None
-        self.ed_prof = None
-        self.active_prof = None
-        self.ed_built = False
-        self.preset_sig = None
-        self.preset_data = {"builtin": {}, "custom": {}}
-        self.mon_proc = None
-        self.mon_rate = core.StallRate()
-        self.mon_samples = collections.deque(maxlen=WINDOW_S)
-        self.mon_timer = QTimer(self)
-        self.mon_timer.setInterval(1000)
-        self.mon_timer.timeout.connect(self.monitor_tick)
         self.usb_busy = False
-        self.charts, self.spins, self.dirty_lbl, self.en_lbl, self.apply_btns = {}, {}, {}, {}, {}
+        self.lock_cache = {}
+        self.close_after_calibration = False
+
+        # One reader of the fan service's status and one keeper of a borrowed fan mode, shared by
+        # every tab and the tray.
+        self.watch = ServiceWatcher(self)
+        self.loan = ModeLoan(self.watch, dry_run, self)
+        self.prefs = PanelSettings(self)
+        self.auto_tab = AutoTab(dry_run, watch=self.watch)
+        self.auto_tab.loan, self.auto_tab.mode_hold = self.loan, self.mode_hold
+        self.auto_tab.unproven_key = self.prefs.store.value("all_clean_table", "") or None
+        self.auto_tab.timer.stop()   # status timers run only while the window is shown
+        self.cal_tab = CalibrateTab(dry_run, lambda: self.busy_reason() is not None, self.watch, self.loan)
+        self.cal_tab.runningChanged.connect(self.calibration_changed)
+        self.cal_tab.modelWritten.connect(self.model_written)
+        self.usb_fix = UsbFixCard(dry_run, self.busy_reason, self.watch, self.loan)
+        self.usb_fix.runningChanged.connect(self.usb_test_changed)
+        self.monitor = StallMonitor(dry_run, lambda: "Calibration is using the stall counter."
+                                    if self.cal_tab.process else None)
+        self.editor = CurveEditor(self.lock_reason, self.curve_notes)
+        self.updater = Updater(self, self.prefs)
+        self.settings_tab = SettingsTab(self)
+        self.prefs.changed.connect(self.pref_changed)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -422,34 +142,28 @@ class MainWindow(QMainWindow):
         root.addWidget(masthead)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
-        self.auto_tab = AutoTab(dry_run)
-        self.auto_tab.timer.stop()   # status timers run only while the window is shown
-        self.cal_tab = CalibrateTab(dry_run, lambda: self.acting or self.usb_fix.busy())
-        self.close_after_calibration = False
-        self.cal_tab.runningChanged.connect(self.calibration_changed)
-        self.prefs = PanelSettings(self)
-        self.updater = Updater(self, self.prefs)
-        self.settings_tab = SettingsTab(self)
-        self.prefs.changed.connect(self.pref_changed)
         setup = self.auto_tab.calibration
         setup.set_suggest(self.prefs.get("calibration_setup"))
         setup.startRequested.connect(self.start_calibration)
         setup.dismissed.connect(lambda: self.prefs.set("calibration_setup", False))
         setup.openCalibrate.connect(lambda: self.tabs.setCurrentWidget(self.cal_scroll))
         self.cal_tab.proposalChanged.connect(self.auto_tab.set_proposal)
-        self.tabs.addTab(self._scroll(self.auto_tab), "Overview")
-        self.tabs.addTab(self._scroll(self._build_status_tab()), "Status")
-        self.tabs.addTab(self._build_editor_tab(), "Fan curves")
-        self.tabs.addTab(self._scroll(self._build_monitor_tab()), "Monitor")
-        self.cal_scroll = self._scroll(self.cal_tab)
-        self.tabs.addTab(self.cal_scroll, "Calibrate")
-        self.settings_scroll = self._scroll(self.settings_tab)
-        self.tabs.addTab(self.settings_scroll, "Settings")
         gb, lay = card("Last result")
         self.out = QPlainTextEdit("Nothing run yet.")
         self.out.setReadOnly(True)
         self.out.setMaximumHeight(100)
         lay.addWidget(self.out)
+        self.editor.applyRequested.connect(self.act_many)
+        self.editor.message.connect(self.out.setPlainText)
+        self.monitor.report.connect(self.out.setPlainText)
+        self.tabs.addTab(self._scroll(self.auto_tab), "Overview")
+        self.tabs.addTab(self._scroll(self._build_status_tab()), "Status")
+        self.tabs.addTab(self.editor, "Fan curves")
+        self.tabs.addTab(self._scroll(self._build_monitor_tab()), "Monitor")
+        self.cal_scroll = self._scroll(self.cal_tab)
+        self.tabs.addTab(self.cal_scroll, "Calibrate")
+        self.settings_scroll = self._scroll(self.settings_tab)
+        self.tabs.addTab(self.settings_scroll, "Settings")
         root.addWidget(gb)
         self.tabs.currentChanged.connect(
             lambda i: gb.setVisible(self.tabs.tabText(i) not in ("Overview", "Calibrate", "Settings")))
@@ -475,6 +189,8 @@ class MainWindow(QMainWindow):
         """)
         self._set_banner()
         self.resize(1280, 800)
+        self.watch.changed.connect(self.service_changed)
+        self.loan.changed.connect(self.holds_changed)
 
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
@@ -491,7 +207,7 @@ class MainWindow(QMainWindow):
 
     def hideEvent(self, e):
         super().hideEvent(e)
-        # Hidden in the tray, only the tray's light service poll keeps running.
+        # Hidden in the tray, only the light 2 s read of the service status keeps running.
         self.timer.stop()
         self.auto_tab.timer.stop()
 
@@ -520,6 +236,16 @@ class MainWindow(QMainWindow):
         """The Overview's setup buttons: run auto-tune from the Calibrate tab, where it can be followed."""
         self.tabs.setCurrentWidget(self.cal_scroll)
         self.cal_tab.start_autotune(kind, setup=True)
+
+    def model_written(self, table, all_clean):
+        """Remember, in the panel's own settings, whether the installed table came from a run in
+        which no step ever dropped: the Overview then says it is unproven for daily use."""
+        key = table_key(table) if all_clean else None
+        self.prefs.store.setValue("all_clean_table", key or "")
+        self.prefs.store.sync()
+        self.auto_tab.unproven_key = key
+        self.auto_tab.update_calibration()
+        self.settings_tab.refresh()
 
     def show_settings(self):
         self.tabs.setCurrentWidget(self.settings_scroll)
@@ -565,16 +291,18 @@ class MainWindow(QMainWindow):
         return b
 
     # -- status tab --
+    # -- status tab --
     def _build_status_tab(self):
         w = QWidget()
         g = QGridLayout(w)
-        self.read_forms = {}
+        self.read_forms, self.read_boxes = {}, {}
         for idx, (key, title) in enumerate((("temps", "Temperatures"), ("fans", "Fans"), ("cpu", "CPU"), ("gpu", "GPU"))):
             box, lay = card(title)
             form = QFormLayout()
             lay.addLayout(form)
             lay.addStretch(1)
             self.read_forms[key] = form
+            self.read_boxes[key] = (box, title)
             g.addWidget(box, 0, idx)
 
         # fan preset
@@ -627,166 +355,11 @@ class MainWindow(QMainWindow):
         g.setRowStretch(3, 1)
         return w
 
-    # -- editor tab --
-    def _build_editor_tab(self):
-        outer = QScrollArea()
-        outer.setWidgetResizable(True)
-        outer.setFrameShape(QFrame.NoFrame)
-        w = QWidget()
-        outer.setWidget(w)
-        lay = QVBoxLayout(w)
-        self.edmsg = QLabel("")
-        self.edmsg.setWordWrap(True)
-        lay.addWidget(self.edmsg)
-        self.edmain = QWidget()
-        lay.addWidget(self.edmain)
-        lay.addStretch(1)
-        m = QVBoxLayout(self.edmain)
-        m.setContentsMargins(0, 0, 0, 0)
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Profile:"))
-        self.prof_combo = QComboBox()
-        for n in core.PROFILES:
-            self.prof_combo.addItem(n, n)
-        self.prof_combo.activated.connect(self.on_profile_chosen)
-        row.addWidget(self.prof_combo)
-        self.edact = QLabel("")
-        row.addWidget(self.edact)
-        row.addStretch(1)
-        m.addLayout(row)
-        self.curve_lock = lock_note()
-        m.addWidget(self.curve_lock)
-        self.warn_box = QVBoxLayout()
-        self.warn_labels = []
-        for _ in range(3):
-            l = QLabel("")
-            l.setWordWrap(True)
-            l.setStyleSheet(WARN_CSS)
-            l.hide()
-            self.warn_box.addWidget(l)
-            self.warn_labels.append(l)
-        m.addLayout(self.warn_box)
-
-        fans = QHBoxLayout()
-        m.addLayout(fans)
-        for f, label in FAN_LABELS:
-            col = QVBoxLayout()
-            head = QHBoxLayout()
-            h = QLabel("<b>%s fan</b>" % label)
-            head.addWidget(h)
-            dv = QLabel("Unsaved edits")
-            dv.setStyleSheet(WARN_CSS)
-            dv.hide()
-            head.addWidget(dv)
-            en = QLabel("")
-            head.addWidget(en)
-            head.addStretch(1)
-            ap = self.add_action_button("Apply")
-            ap.clicked.connect(lambda _=False, fan=f: self.apply_fans([fan]))
-            head.addWidget(ap)
-            col.addLayout(head)
-            chart = CurveWidget()
-            chart.dragged.connect(lambda i, t, v, fan=f: self.on_drag(fan, i, t, v))
-            col.addWidget(chart, 1)
-            grid = QGridLayout()
-            grid.setSpacing(3)
-            sp_list = []
-            for i in range(8):
-                a, b = QSpinBox(), QSpinBox()
-                a.setRange(TMIN, TMAX)
-                b.setRange(0, 100)
-                a.setSuffix(" C")
-                b.setSuffix(" %")
-                for x in (a, b):
-                    x.setKeyboardTracking(False)
-                a.setToolTip("Point %d temperature (C)" % (i + 1))
-                b.setToolTip("Point %d speed (%%)" % (i + 1))
-                a.valueChanged.connect(lambda v, fan=f, i=i: self.on_spin(fan, i, "t", v))
-                b.valueChanged.connect(lambda v, fan=f, i=i: self.on_spin(fan, i, "p", v))
-                grid.addWidget(a, i % 4, (i // 4) * 2)
-                grid.addWidget(b, i % 4, (i // 4) * 2 + 1)
-                sp_list.append((a, b))
-            col.addLayout(grid)
-            fans.addLayout(col, 1)
-            self.charts[f], self.spins[f], self.dirty_lbl[f], self.en_lbl[f], self.apply_btns[f] = chart, sp_list, dv, en, ap
-
-        row = QHBoxLayout()
-        self.apply_all = self.add_action_button("Apply all three", lambda: self.apply_fans([f for f, _ in FAN_LABELS]))
-        row.addWidget(self.apply_all)
-        b = QPushButton("Reload from saved")
-        b.clicked.connect(self.on_reload)
-        self.action_buttons.append(b)
-        row.addWidget(b)
-        self.eddirty = QLabel("Unsaved edits")
-        self.eddirty.setStyleSheet(WARN_CSS)
-        self.eddirty.hide()
-        row.addWidget(self.eddirty)
-        row.addStretch(1)
-        m.addLayout(row)
-        m.addWidget(note_label("Drag points, or type values. Temperature in C, speed in %. Applying runs asusctl for the chosen profile."))
-
-        line = QFrame()
-        line.setFrameShape(QFrame.HLine)
-        m.addWidget(line)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("<b>Presets</b>"))
-        self.psel = QComboBox()
-        self.psel.setMinimumWidth(200)
-        self.psel.currentIndexChanged.connect(self._psel_changed)
-        row.addWidget(self.psel)
-        bl = QPushButton("Load preset into editor")
-        bl.clicked.connect(self.on_preset_load)
-        self.pdel = QPushButton("Delete custom preset")
-        self.pdel.clicked.connect(self.on_preset_delete)
-        self.action_buttons += [bl, self.pdel]
-        row.addWidget(bl)
-        row.addWidget(self.pdel)
-        row.addWidget(note_label("Loading only fills the editor; nothing is applied."), 1)
-        m.addLayout(row)
-        row = QHBoxLayout()
-        self.pname = QLineEdit()
-        self.pname.setMaxLength(32)
-        self.pname.setPlaceholderText("Preset name")
-        self.pname.setMaximumWidth(240)
-        row.addWidget(self.pname)
-        bs = QPushButton("Save as preset")
-        bs.clicked.connect(self.on_preset_save)
-        self.action_buttons.append(bs)
-        row.addWidget(bs)
-        row.addWidget(note_label("Saves all three fan curves as edited. Does not apply them."), 1)
-        m.addLayout(row)
-        self.edmain.hide()
-        return outer
-
     # -- monitor tab --
     def _build_monitor_tab(self):
         w = QWidget()
         lay = QVBoxLayout(w)
-        box, bl = card("Live stall monitor")
-        bl.addWidget(QLabel("<b>Chipset stalls per second (same events that drop USB audio packets; 0 = clean)</b>"))
-        row = QHBoxLayout()
-        self.mon_btn = QPushButton("Start monitor")
-        self.mon_btn.setCheckable(True)
-        self.mon_btn.clicked.connect(self.on_monitor_toggle)
-        row.addWidget(self.mon_btn)
-        self.mon_now = QLabel("Now: n/a")
-        f = self.mon_now.font()
-        f.setBold(True)
-        self.mon_now.setFont(f)
-        row.addWidget(self.mon_now)
-        self.mon_stats = QLabel("Peak (5 min): n/a    Average (5 min): n/a")
-        row.addWidget(self.mon_stats)
-        row.addStretch(1)
-        bl.addLayout(row)
-        self.mon_msg = QLabel("Stopped.")
-        bl.addWidget(self.mon_msg)
-        bl.addWidget(note_label("While the monitor runs it plays inaudible silence on the internal sound device, so the internal speakers cannot play other sound. It is not started automatically."))
-        self.mon_chart = MonitorChart()
-        bl.addWidget(self.mon_chart, 1)
-        lay.addWidget(box, 2)
-        self.usb_fix = UsbFixCard(self.dry_run, self.usb_fix_blocked)
-        self.usb_fix.runningChanged.connect(lambda _running: self.background_finished())
+        lay.addWidget(self.monitor, 2)
         lay.addWidget(self.usb_fix)
 
         box, ul = card("USB drop check")
@@ -808,108 +381,69 @@ class MainWindow(QMainWindow):
         lay.addWidget(box, 1)
         return w
 
-    def usb_fix_blocked(self):
-        """Why the USB audio fix cannot run now (another action owns the fans or a password dialog)."""
-        if self.cal_tab.process or self.cal_tab.mode_timer.isActive():
-            return "Wait for the calibration run to finish."
+    # ---- who is busy ----
+    def busy_reason(self, action=None):
+        """Why something that needs the fans, the fan service or a password dialog must wait, or
+        None. The one answer for the updater, the USB audio fix, a calibration start and quitting.
+        With `action` (a whitelisted action's name) only what that action would cross counts: a
+        preset can be saved during a three-hour auto-tune, a fan curve cannot be applied."""
+        if action is None or action in FAN_ACTIONS:
+            if self.cal_tab.busy():
+                return "Wait for the calibration run to finish."
+        if action is None or action in PASSWORD_ACTIONS:
+            if self.cal_tab.writer:
+                return "Wait until the fan table has been written."
+            if self.usb_fix.running:
+                return "Wait for the USB audio fix test to finish."
+            if self.usb_fix.busy():
+                return "Wait for the USB audio driver change to finish."
+            if self.updater.proc is not None:
+                return "Wait for the update to finish installing."
         if self.acting or self.usb_busy:
             return "Wait for the current panel action to finish."
         return None
 
-    def monitor_running(self):
-        return self.mon_proc is not None
+    def mode_hold(self):
+        """Why the fan mode must not be changed by hand now: a run set Off and gives the mode back
+        itself. Changing it meanwhile would undo the run's Off (or be undone at its end)."""
+        if self.cal_tab.busy():
+            return "A calibration run holds the fan mode until it ends."
+        if self.usb_fix.running:
+            return "The USB audio fix test holds the fan mode until it ends."
+        return None
 
-    def on_monitor_toggle(self, checked):
-        if checked:
-            self.monitor_start()
-        else:
-            self.monitor_stop("Stopped.")
-
-    def monitor_start(self):
-        if self.mon_proc is not None:
-            return
-        if self.cal_tab.process:
-            self.mon_btn.setChecked(False)
-            self.mon_msg.setText("Calibration is using the stall counter.")
-            return
-        if core.sound_device_busy():
-            self.mon_btn.setChecked(False)
-            self.mon_msg.setText("internal sound device busy")
-            self.out.setPlainText("Error: internal sound device busy")
-            return
-        if self.dry_run:
-            self.out.setPlainText("dry run, not executed:\n" + " ".join(core.MONITOR_APLAY))
-            self.mon_btn.setChecked(False)
-            self.mon_msg.setText("Dry run: aplay not started.")
-            return
-        try:
-            self.mon_proc = subprocess.Popen(core.MONITOR_APLAY, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL, cwd=core.ROOT)
-        except OSError as e:
-            self.mon_btn.setChecked(False)
-            self.mon_msg.setText("Could not start aplay: %s" % e)
-            return
-        self.mon_rate = core.StallRate()
-        self.mon_samples.clear()
-        self.mon_btn.setChecked(True)   # also when started from the tray
-        self.mon_btn.setText("Stop monitor")
-        self.mon_msg.setText("Running (aplay pid %d)." % self.mon_proc.pid)
-        self.mon_timer.start()
-        self.monitor_tick()
-
-    def monitor_stop(self, msg):
-        self.mon_timer.stop()
-        p, self.mon_proc = self.mon_proc, None
-        if p is not None:
-            try:
-                if p.poll() is None:
-                    p.terminate()
-                    try:
-                        p.wait(2)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
-                        p.wait(2)
-            except OSError:
-                pass
-        self.mon_btn.setChecked(False)
-        self.mon_btn.setText("Start monitor")
-        self.mon_msg.setText(msg)
-
-    def monitor_tick(self):
-        if self.mon_proc is not None and self.mon_proc.poll() is not None:
-            code = self.mon_proc.returncode
-            self.monitor_stop("aplay exited on its own (code %s); monitor stopped." % code)
-            self.out.setPlainText("aplay exited on its own (code %s); monitor stopped." % code)
-            return
-        board = core.read_temps().get("board_c")
-        self.monitor_feed(core.read_irq_total(), time.monotonic(), board)
-
-    def monitor_feed(self, total, now, board=None):
-        """Feed one IRQ total (callable from tests with synthetic counts). Returns stalls/s or None."""
-        rate = self.mon_rate.feed(total, now)
-        if rate is None:
-            return None
-        self.mon_samples.append((rate, board))
-        vals = [s for s, _ in self.mon_samples]
-        self.mon_now.setText("Now: %.2f stalls/s" % rate)
-        self.mon_stats.setText("Peak (5 min): %.2f    Average (5 min): %.2f" % (max(vals), sum(vals) / len(vals)))
-        self.mon_chart.set_samples(self.mon_samples)
-        return rate
+    def can_quit_now(self):
+        """Nothing is running that must put things back first."""
+        return not (self.cal_tab.process or self.usb_fix.running)
 
     def on_usb_check(self):
         if self.acting or self.usb_busy:
             return
+        reason = self.busy_reason("usb-drop-check")
+        if reason:
+            self.show_error(reason)
+            return
         self.usb_busy = True
         self.set_busy(True)
         self.out.setPlainText("Running USB drop check (about 10 s). A password dialog will appear...")
-        self.launch(lambda sig: UsbJob(self.dry_run, sig), self._usb_done)
+        run = commands.ActionRun([("usb-drop-check", {}, None)], self.dry_run, self)
+        run.finished.connect(self._usb_done)
+        run.start()
 
     def _usb_done(self, res):
         self.usb_busy = False
-        self.out.setPlainText(res["text"])
+        j = res["results"][0] if res["results"] else {}
+        text, parsed = res["text"], None
+        if not self.dry_run:
+            p = core.parse_usbdrop(j.get("output", ""))
+            if j.get("returncode") == 0 and (p["devices"] or p["none"]) and not p["error"]:
+                parsed = p
+            else:
+                text = "USB drop check failed%s.\nRaw output:\n%s" % (" (%s)" % p["error"] if p["error"] else "", text)
+        self.out.setPlainText(text)
         self.set_busy(False)
-        if res.get("parsed") is not None:
-            self.show_usb(res["parsed"])
+        if parsed is not None:
+            self.show_usb(parsed)
         elif not self.dry_run:
             self.usb_msg.setText("Check failed; see Last result.")
 
@@ -935,14 +469,24 @@ class MainWindow(QMainWindow):
 
     def calibration_changed(self, running):
         self.auto_tab.calibrating = running
-        self.auto_tab.refresh()
-        self.apply_locks()
+        self.holds_changed()
         if not running:
             self.background_finished()
 
+    def usb_test_changed(self, _running):
+        self.holds_changed()
+        self.background_finished()
+
+    def holds_changed(self):
+        """A run started or ended: the mode control, the locks and the update button follow."""
+        self.lock_cache.clear()
+        self.auto_tab.show_service()
+        self.apply_locks()
+        self.settings_tab.refresh()
+
     def background_finished(self):
         """Quit once a calibration run and a USB audio fix test have both put things back."""
-        if self.close_after_calibration and not self.cal_tab.process and not self.usb_fix.running:
+        if self.close_after_calibration and self.can_quit_now():
             QTimer.singleShot(0, self.quit_app)
 
     def closeEvent(self, e):
@@ -956,9 +500,11 @@ class MainWindow(QMainWindow):
 
     def quit_app(self):
         """Quit now, or after a running calibration has restored the exact curve and a USB audio fix
-        test has put the device back (returns False then)."""
+        test has put the device back (returns False then). A run still waiting for the fan service
+        to acknowledge Off is called off: the mode goes back at once and nothing starts."""
         self.quitting = True
-        if self.cal_tab.process or self.usb_fix.running:
+        self.cal_tab.cancel_switch()
+        if not self.can_quit_now():
             self.close_after_calibration = True
             self.cal_tab.stop()
             self.usb_fix.stop()
@@ -969,10 +515,15 @@ class MainWindow(QMainWindow):
         return True
 
     def shutdown(self):
+        """Idempotent: quitting reaches this both from quit_app() and from aboutToQuit."""
         self.auto_tab.shutdown()
         self.usb_fix.shutdown()
         self.updater.stop()
-        self.monitor_stop("Stopped.")
+        self.monitor.stop("Stopped.")
+        if not self.stopped:
+            self.stopped = True
+            self.loan.shutdown()        # a borrowed fan mode never stays behind
+            commands.stop_all()         # no helper keeps the process alive without a window or tray
         if self.tray is not None:
             self.tray.remove()
 
@@ -987,12 +538,23 @@ class MainWindow(QMainWindow):
         self.refreshing = False
         if res.get("_error"):
             self.banner.setText("Cannot read status: " + res["_error"])
+            self.mark_stale(True)
             return
         self._set_banner()
+        self.mark_stale(False)
         self.last_status = res
         self.auto_tab.set_system(res)
         self.render(res)
         self.first_status = True
+
+    def mark_stale(self, stale):
+        """A failed status poll: the readings on screen are old, so they are greyed and labelled,
+        and the Overview stops showing the last CPU and GPU values as current."""
+        for key, (box, title) in self.read_boxes.items():
+            box.setTitle(title + "  ·  not updating" if stale else title)
+            box.setEnabled(not stale)
+        if stale:
+            self.auto_tab.set_system({})
 
     def _fill(self, key, rows):
         form = self.read_forms[key]
@@ -1053,9 +615,9 @@ class MainWindow(QMainWindow):
             self.cap.setValue(min(100, max(40, u["max_perf_pct"])))
             self.cap_set = True
         try:
-            self.render_editor(s)
+            self.editor.set_status(s)
         except Exception as e:
-            self.edmsg.setText("Editor error: %s" % e)
+            self.editor.edmsg.setText("Editor error: %s" % e)
         self.apply_locks()
 
     # ---- actions ----
@@ -1063,13 +625,30 @@ class MainWindow(QMainWindow):
         self.acting = busy
         for b in self.action_buttons:
             b.setEnabled(not busy)
+        self.editor.set_busy(busy)
         if not busy:
-            self.pdel.setEnabled(self.psel.currentData() is not None and str(self.psel.currentData()).startswith("c:"))
             self.apply_locks()
+        self.settings_tab.refresh()
+
+    def service_changed(self, *_):
+        """A fresh service sample: the curve locks follow it (the only place they are recomputed
+        besides a run starting or ending; dragging a curve point uses the cached answers)."""
+        self.lock_cache.clear()
+        self.apply_locks()
 
     def lock_reason(self, profile):
-        state, s = core.fan_service()
-        return core.curve_lock(profile, state, s, calibrating=bool(self.cal_tab.process))
+        if profile not in self.lock_cache:
+            self.lock_cache[profile] = core.curve_lock(profile, self.watch.state, self.watch.sample,
+                                                       calibrating=self.cal_tab.busy())
+        return self.lock_cache[profile]
+
+    def curve_notes(self, profile):
+        """Extra warnings for the curve editor."""
+        s = self.watch.sample
+        if (profile == "performance" and self.watch.state == "Running" and s and s["mode"] == "off"
+                and self.lock_reason(profile) is None):
+            return [core.OFF_CURVE_NOTE]
+        return []
 
     def apply_locks(self):
         """Disable applying curves the fan service or a calibration run owns, and say why."""
@@ -1078,12 +657,7 @@ class MainWindow(QMainWindow):
             b.setEnabled(not self.acting and perf is None)
         self.preset_lock.setText(perf or "")
         self.preset_lock.setVisible(perf is not None)
-        reason = self.lock_reason(self.ed_prof) if self.ed_prof else None
-        for b in [*self.apply_btns.values(), self.apply_all]:
-            b.setEnabled(not self.acting and reason is None)
-            b.setToolTip(reason or "")
-        self.curve_lock.setText(reason or "")
-        self.curve_lock.setVisible(reason is not None)
+        self.editor.refresh_editor()      # its lock, and the note for a curve applied while the service is Off
 
     def act(self, name, body=None):
         self.act_many([(name, body or {}, None)])
@@ -1091,248 +665,33 @@ class MainWindow(QMainWindow):
     def act_many(self, jobs):
         if self.acting:
             return
-        if self.cal_tab.process and any(j[0] in ("fan-curve", "fan-preset", "stall-test") for j in jobs):
-            self.show_error("Finish the calibration session first.")
-            return
         for name, body, _ in jobs:
+            reason = self.busy_reason(name)
+            if reason and name in FAN_ACTIONS:
+                reason = "Finish the calibration session first."
             profile = "performance" if name == "fan-preset" else body.get("profile") if name == "fan-curve" else None
-            reason = self.lock_reason(profile) if profile else None
+            reason = reason or (self.lock_reason(profile) if profile else None)
             if reason:
                 self.show_error(reason)
                 self.apply_locks()
                 return
         self.set_busy(True)
         self.out.setPlainText("Running %s..." % ", ".join(j[2] or j[0] for j in jobs))
-        self.launch(lambda sig: ActionJob(jobs, self.dry_run, sig), self._action_done)
+        run = commands.ActionRun(jobs, self.dry_run, self)
+        run.finished.connect(lambda res: self._action_done(jobs, res))
+        run.start()
 
-    def _action_done(self, res):
+    def _action_done(self, jobs, res):
         self.out.setPlainText(res["text"])
+        if not self.dry_run:
+            # Fans whose curve was really written follow the saved curve again.
+            self.editor.applied([job[1]["fan"] for job, r in zip(jobs, res["results"])
+                                 if job[0] == "fan-curve" and r.get("ok")])
         self.set_busy(False)
         self.refresh()
 
     def show_error(self, msg):
         self.out.setPlainText("Error: " + msg)
-
-    # ---- fan curve editor ----
-    def from_pwm(self, pts):
-        return [[t, pct_of(w), w] for t, w in pts]
-
-    @staticmethod
-    def pwm_of(p):
-        return p[2] if p[2] is not None else round(p[1] * 255 / 100)
-
-    def send_pts(self, f):
-        return [[p[0], self.pwm_of(p)] for p in self.ed[f]]
-
-    def is_dirty(self, f):
-        sv = self.stored and self.stored.get(self.ed_prof, {}).get(f, {}).get("points")
-        if not sv:
-            return False
-        return any(p[0] != sv[i][0] or self.pwm_of(p) != sv[i][1] for i, p in enumerate(self.ed[f]))
-
-    def any_dirty(self):
-        return bool(self.ed) and any(self.is_dirty(f) for f, _ in FAN_LABELS)
-
-    def load_from_stored(self):
-        self.ed = {f: self.from_pwm(self.stored[self.ed_prof][f]["points"]) for f, _ in FAN_LABELS}
-
-    def clamp_point(self, f, i, t, v):
-        a = self.ed[f]
-        t, v = round(t), round(v)
-        t = max(a[i - 1][0] + 1 if i > 0 else TMIN, min(a[i + 1][0] - 1 if i < 7 else TMAX, t))
-        t = max(TMIN + i, min(TMAX - (7 - i), t))
-        v = max(a[i - 1][1] if i > 0 else 0, min(a[i + 1][1] if i < 7 else 100, v))
-        return t, v
-
-    def set_point(self, f, i, t, v):
-        p = self.ed[f][i]
-        nt, nv = self.clamp_point(f, i, t, v)
-        if nv != p[1]:
-            p[2] = None     # percent edited: pwm is recomputed from it; otherwise the stored pwm is kept
-        p[0], p[1] = nt, nv
-
-    def redraw(self, f):
-        self.charts[f].set_points(self.ed[f])
-        self.charts[f].update()
-        for i, p in enumerate(self.ed[f]):
-            a, b = self.spins[f][i]
-            for sp, val in ((a, p[0]), (b, p[1])):
-                if sp.value() != val:
-                    sp.blockSignals(True)
-                    sp.setValue(val)
-                    sp.blockSignals(False)
-
-    def full_redraw(self):
-        for f, _ in FAN_LABELS:
-            self.redraw(f)
-        self.refresh_editor()
-
-    def warn_list(self):
-        w = []
-        if not self.ed:
-            return w
-        if self.ed_prof == "performance":
-            if any(62 <= p[0] <= 70 and p[1] < 70 for p in self.ed["mid"]):
-                w.append("The calibrated light-load curve uses 70% middle fan from 62 °C.")
-            if any(p[0] >= 72 and p[1] < 80 for fan in core.FANS for p in self.ed[fan]):
-                w.append("The calibrated heavy-load curve reaches 80% on all three fans at 72 °C.")
-        if self.ed_prof != self.active_prof:
-            w.append("Editing %s, which is not the active profile (%s). The change takes effect when %s is selected."
-                     % (self.ed_prof, na(self.active_prof), self.ed_prof))
-        return w
-
-    def refresh_editor(self):
-        if not self.ed_built or not self.stored:
-            return
-        anyd = False
-        for f, _ in FAN_LABELS:
-            d = self.is_dirty(f)
-            anyd = anyd or d
-            self.dirty_lbl[f].setVisible(d)
-            self.apply_btns[f].setText("Apply to " + self.ed_prof)
-            self.en_lbl[f].setText("saved curve " + ("enabled" if self.stored[self.ed_prof][f]["enabled"] else "disabled"))
-        self.eddirty.setVisible(anyd)
-        msgs = self.warn_list()
-        for i, l in enumerate(self.warn_labels):
-            l.setText(msgs[i] if i < len(msgs) else "")
-            l.setVisible(i < len(msgs))
-        self.edact.setText("Active profile: " + na(self.active_prof))
-        self.apply_locks()
-
-    def render_editor(self, s):
-        self.stored = s["stored_curves"]
-        p = s["cpu"].get("platform_profile")
-        self.active_prof = p if p in core.PROFILES else None
-        self.fill_presets(s)
-        if not self.stored:
-            self.edmsg.setText("Could not read or parse /etc/asusd/fan_curves.ron, so the editor is unavailable.")
-            self.edmain.hide()
-            return
-        self.edmsg.setText("")
-        self.edmain.show()
-        if not self.ed_built:
-            self.ed_built = True
-            self.ed_prof = self.active_prof or "performance"
-            self.prof_combo.setCurrentIndex(self.prof_combo.findData(self.ed_prof))
-            self.load_from_stored()
-            self.full_redraw()
-        for i in range(self.prof_combo.count()):
-            n = self.prof_combo.itemData(i)
-            self.prof_combo.setItemText(i, n + (" (active)" if n == self.active_prof else ""))
-        self.refresh_editor()
-
-    def fill_presets(self, s):
-        sig = (tuple(s.get("preset_curves", {})), tuple(s.get("custom_presets", {})))
-        self.preset_data = {"builtin": s.get("preset_curves", {}), "custom": s.get("custom_presets", {})}
-        if sig != self.preset_sig:
-            self.preset_sig = sig
-            old = self.psel.currentData()
-            self.psel.blockSignals(True)
-            self.psel.clear()
-            for k in self.preset_data["builtin"]:
-                self.psel.addItem("Built-in: " + k, "b:" + k)
-            for k in self.preset_data["custom"]:
-                self.psel.addItem("Custom: " + k, "c:" + k)
-            idx = self.psel.findData(old)
-            self.psel.setCurrentIndex(idx if idx >= 0 else 0)
-            self.psel.blockSignals(False)
-        if not self.acting:
-            self.pdel.setEnabled(str(self.psel.currentData() or "").startswith("c:"))
-
-    def _psel_changed(self, _i):
-        if not self.acting:
-            self.pdel.setEnabled(str(self.psel.currentData() or "").startswith("c:"))
-
-    # ---- editor events ----
-    def confirm(self, title, text):
-        return QMessageBox.question(self, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
-
-    def on_drag(self, f, i, t, v):
-        if not self.ed:
-            return
-        self.set_point(f, i, t, v)
-        self.redraw(f)
-        self.refresh_editor()
-
-    def on_spin(self, f, i, kind, value):
-        if not self.ed:
-            return
-        p = self.ed[f][i]
-        if kind == "t":
-            self.set_point(f, i, value, p[1])
-        else:
-            self.set_point(f, i, p[0], value)
-        self.redraw(f)
-        a, b = self.spins[f][i]   # show the clamped value
-        for sp, val in ((a, p[0]), (b, p[1])):
-            if sp.value() != val:
-                sp.blockSignals(True)
-                sp.setValue(val)
-                sp.blockSignals(False)
-        self.refresh_editor()
-
-    def on_profile_chosen(self, idx):
-        new = self.prof_combo.itemData(idx)
-        if new == self.ed_prof:
-            return
-        if self.any_dirty() and not self.confirm("Fan curves", "Discard unsaved edits and switch profile?"):
-            self.prof_combo.setCurrentIndex(self.prof_combo.findData(self.ed_prof))
-            return
-        self.ed_prof = new
-        self.load_from_stored()
-        self.full_redraw()
-
-    def on_reload(self):
-        if not self.stored:
-            return
-        self.load_from_stored()
-        self.full_redraw()
-        self.out.setPlainText("Edits discarded; showing saved curves for %s." % self.ed_prof)
-
-    def check_send(self, f):
-        try:
-            core.validate_points(self.send_pts(f), f)
-            return True
-        except ValueError as e:
-            self.show_error(str(e))
-            return False
-
-    def apply_fans(self, fans):
-        if not self.ed or not all(self.check_send(f) for f in fans):
-            return
-        self.act_many([("fan-curve", {"profile": self.ed_prof, "fan": f, "points": self.send_pts(f)},
-                        "%s -> %s" % (f, self.ed_prof)) for f in fans])
-
-    def on_preset_load(self):
-        v = self.psel.currentData()
-        if not v or not self.ed:
-            return
-        k = v[2:]
-        src = (self.preset_data["custom"] if v[0] == "c" else self.preset_data["builtin"]).get(k)
-        if not src:
-            return
-        for f, _ in FAN_LABELS:
-            self.ed[f] = self.from_pwm(src[f])
-        self.full_redraw()
-        self.out.setPlainText("Loaded preset '%s' into the editor. Nothing was applied." % k)
-
-    def on_preset_delete(self):
-        v = self.psel.currentData()
-        if not v or not str(v).startswith("c:"):
-            return
-        if self.confirm("Delete preset", "Delete custom preset '%s'?" % v[2:]):
-            self.act("delete-preset", {"name": v[2:]})
-
-    def on_preset_save(self):
-        if not self.ed:
-            return
-        n = self.pname.text().strip()
-        if not core.NAME_RE.fullmatch(n):
-            self.show_error("preset name must be 1-32 characters: letters, digits, space, dash, underscore.")
-            return
-        if not all(self.check_send(f) for f, _ in FAN_LABELS):
-            return
-        self.act("save-preset", {"name": n, "curves": {f: self.send_pts(f) for f, _ in FAN_LABELS}})
 
 
 # ---- single instance, startup ----------------------------------------------------------------
@@ -1366,11 +725,13 @@ def main():
         server = QLocalServer()
         server.listen(server_name())
     win = MainWindow(dry_run=a.dry_run)
-    atexit.register(lambda: win.mon_proc is not None and win.mon_proc.poll() is None and win.mon_proc.kill())
+    atexit.register(win.monitor.kill)
     app.aboutToQuit.connect(win.shutdown)
     # At logout, close requests must quit instead of hiding to the tray.
     app.commitDataRequest.connect(lambda _manager: setattr(win, "quitting", True))
-    for sg in (signal.SIGINT, signal.SIGTERM):
+    # SIGHUP too (the terminal or session went away): unhandled, it would end the panel without
+    # stopping the stall monitor or giving a borrowed fan mode back.
+    for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sg, lambda *_: win.quit_app())
     sigtimer = QTimer()          # lets Python run the signal handlers while Qt's loop is busy
     sigtimer.timeout.connect(lambda: None)
@@ -1397,7 +758,17 @@ def main():
         if win.tray is None or not a.tray:   # without a tray icon the window is the only way in
             win.show()
     place()
-    return app.exec()
+    code = app.exec()
+    if server:
+        server.close()      # a panel started right now (after an update) must not find this one "running"
+    if commands.abandoned:
+        # A root helper (an update, say) is still working and cannot be stopped. Leaving through
+        # the interpreter would wait for it in QProcess's destructor, so leave at once; it finishes
+        # on its own, writing to a file instead of a pipe to this process.
+        win.prefs.store.sync()
+        sys.stdout.flush()
+        os._exit(code)
+    return code
 
 
 if __name__ == "__main__":

@@ -295,14 +295,38 @@ Click counting in recordings (mono 16-bit 48 kHz WAV, high-passed at 17.5 kHz fi
 
 `rog-fand` samples the G814JZ every two seconds. Smoothed GPU watts select minimum
 CPU/GPU/middle fan levels. Each point keeps the higher of the calibrated balanced PWM
-and the requested floor. Two consecutive USB drop samples, or one large burst (200 or more
-skipped packets in a sample), trigger a boost and raise the learned airflow for that situation
-(see [How auto mode learns](#how-auto-mode-learns)). Status reports missing sensors. The conservative floor of at least 60/60/80 applies only when
+and the requested floor. USB drops trigger a boost and raise the learned airflow for that
+situation (see [How auto mode learns](#how-auto-mode-learns)). A boost needs one of:
+- two drop samples in a row;
+- one large burst: 200 or more skipped packets in a sample (`quick_boost_drops`);
+- three drop samples within five minutes (`rate_boost_samples`, `rate_boost_window_s`; since
+  0.11). An audible dropout can be 1 ms, about 8 packets, so small separate drops never met the
+  first two rules and the level they happened at counted as clean. Three in five minutes is far
+  above the target of one drop in 8 hours, and a single stray sample still triggers nothing.
+
+Status reports missing sensors. The conservative floor of at least 60/60/80 applies only when
 GPU power, a temperature or a fan speed has been missing for three consecutive samples (6 s);
-a single gap holds the last GPU reading. CPU power (RAPL) and usbmon are reported when missing
+a single gap holds the last GPU reading, and one at the first sample waits on the table's lowest
+row. The platform profile is held the same way, so one failed read does not hand the fans back.
+CPU power (RAPL) and usbmon are reported when missing
 but never force the fallback, because they only feed the heat display and the feedback.
 USB skips in the first second of a stream (after 2 s without traffic) are reported as
-`warmup_skipped` and do not count as drops.
+`warmup_skipped` and do not count as drops. Packets of a cancelled transfer (the stream stopping,
+the device unplugged) are not counted at all. `status.json` also carries running totals per
+device since the service started (`usb.totals`: `bus`, `dev`, `path`, `name`, `packets`,
+`skipped`, `warmup_skipped`), so a reader that misses a sample loses no drops.
+
+**Failures the service rides out** (since 0.11). The loop no longer stops for them:
+- **asusctl or asusd** (a restart, a timeout, output it cannot read, a damaged receipt): fan
+  control is skipped and retried after 2, 4, 8 ... 60 s. Sampling, the ramp and learning go on.
+- **A full disk:** the state, status and sample files are retried the same way. Learned levels
+  stay marked unsaved until a write succeeds. Performance is still raised without its receipt
+  file (the receipt is the configured base curve; it is kept in memory).
+- **Reporting:** one event per kind of error, for example `fan control failed (command exit
+  status 1); retrying`, and one when it works again. `status.json` lists failing steps in
+  `faults`, and profiles whose own curves wait to be handed back in `pending_restore`.
+- **Suspend:** after a resume the curves are written again, and drops are ignored for 10 s while
+  devices and streams come back.
 
 **Extra board temperatures** (2026-11-19). The chipset has no readable temperature sensor, and
 SEN3 alone predicts stalls poorly: stalls at 70 C under light load, none at 79-84 C with full
@@ -363,6 +387,12 @@ Varying speed this slowly does not wear them; constant full speed and start/stop
 An existing `/etc/rog-fand/config.json` was written as a full copy of the old example. Timing
 values equal to the old defaults (`fall_s` 60, `hold_s` 60, `down_step_s` 20, `clean_s` 1800 or
 900) are therefore treated as unset and pick up the new defaults. Any other value you set is kept.
+Keys missing from it take the example's defaults, and keys the service has retired
+(`learn_probe_s`) are ignored with one log line instead of stopping the service.
+
+A floor never stops below its target on the way up (since 0.11). Before, a rise of less than 5
+points was not followed, so a table row of 38/43/74 stayed at 35/40/70 and a target of 33 stopped
+at 30. The 5-point dead band remains on the way down, where it prevents hunting.
 
 ### How auto mode learns
 
@@ -380,10 +410,15 @@ streamed cleanly and how often it dropped.
   The table stays the minimum. Each 5-point step goes to the fan where it adds the least noise
   (`noise_weights`, the middle fan counts double): a level of 30 on 0/0/0 is 10/10/10, and on
   35/40/70 the CPU and GPU fans rise to 85 before the middle fan moves. `learn_cap` limits each fan.
-- **What is counted:** per cell and per level, the hours of clean streaming and the drop boosts
-  that happened there. Clean time counts only while audio streams without drops in auto mode, with
-  all sensors present and the fans at that cell's own level. Leftover airflow from a boost, a preset
-  or a hotter cell does not count. A drop is counted at the airflow that was in force.
+- **What is counted:** per cell and per level, the hours of clean streaming and the drop
+  incidents that happened there. Clean time counts only while audio streams without drops in auto
+  mode, with all sensors present and the fans at that cell's own level. Leftover airflow from a
+  boost, a preset or a hotter cell does not count. Nor does the minute after any sample with
+  drops, even one too small to boost on. A drop is counted at the airflow that was in force.
+- **One stall, one drop:** a stall often spans several samples, and the airflow a boost asks for
+  takes seconds to arrive. Boosts within two minutes of the cell's previous one still raise the
+  level, but count as the same incident. Before, three drop samples in a row from level 0 counted
+  against levels 0, 30 and 70, put the breaking point at 85 and took eleven clean hours to undo.
 - **The question:** is this level's drop rate below one drop per 8 hours of audio
   (`learn_target_h`), with 90 % confidence (`learn_confidence`)? Drops are treated as rare random
   events (a Poisson rate with a Gamma estimate, the textbook model for "n events in t hours").
@@ -406,7 +441,10 @@ streamed cleanly and how often it dropped.
 - **One drop is not a verdict:** after an isolated drop at a level with clean hours behind it, the
   breaking point does not move. The level goes up by 30 and is back two clean hours later.
 - **Fading:** evidence loses half its weight per 40 hours of streaming in that cell
-  (`learn_half_life_h`). Nothing fades while a situation does not occur. 40 hours is one to two
+  (`learn_half_life_h`), or in a hotter cell of the same GPU band, which is held up by this cell's
+  breaking point (see Related situations). Otherwise a level inherited from a cool-board situation
+  that no longer occurs would never be retried. Nothing else fades while a situation does not
+  occur. 40 hours is one to two
   weeks of daily listening: long enough to measure a rate of one drop in many hours (a level can
   hold at most 58 hours of evidence), short enough that a new season, a cleaned fan or a new
   kernel is believed within a few weeks.
@@ -434,8 +472,9 @@ the new rules passed only the simulated scenarios in `service/test_rog_fand.py`,
 have been too rare since 0.10 to test against. The default numbers are reasoned, not measured.
 
 The memory is `/var/lib/rog-fand/state.json` (version 3: per cell the level and, for at most 12
-levels, clean seconds and drops). It is saved on every level change and every five minutes while
-audio streams. Version 2 files (0.9, 0.10) are converted on the first start: the level stays, and
+levels, clean seconds and drops; beyond 12 the lightest evidence goes first, a drop weighing as
+much as 8 clean hours, and never the level in use). It is saved on every level change and every
+five minutes while audio streams. Version 2 files (0.9, 0.10) are converted on the first start: the level stays, and
 the level that had dropped becomes a drop there (plus one per failed probe), so the cell holds
 where it was. Margins from before 0.9 are converted too. An unreadable file is moved to
 `state.json.bad` and the service starts fresh.
@@ -462,7 +501,9 @@ Tip: set `log_csv` to true to keep per-minute samples. `--replay` accepts one su
 whole directory and replays the learning on it, ending with a `{"learned": ..., "estimate": ...}`
 line (the state, and per cell the breaking point, the proven level and the evidence). The files
 are readable by root only. Replay assumes auto mode and counts stream warm-up skips as drops,
-because the CSV does not separate them.
+because the CSV does not separate them. Each sample is appended as one line, without forcing it
+to disk (the SSD sits behind the chipset being studied), so a power cut can lose the last
+seconds. Files older than 30 days are deleted, checked once an hour.
 
 **Profiles.** The service protects the platform profiles listed in `profiles` in
 `/etc/rog-fand/config.json`. By default that is all three: Performance, Balanced and Quiet. It used to
@@ -494,7 +535,14 @@ Scripts may still write one line to `/run/rog-fand/mode`:
 `preset:max` (100/100/100). Read `/run/rog-fand/status.json` or `journalctl -u rog-fand`.
 The root-owned `/etc/rog-fand/config.json` holds the base, table and timing. An optional
 `/etc/rog-fand/model.json` supplies a replacement `table` in the example config's format.
-Set `log_csv` to true for per-minute sample files in `/var/log/rog-fand/`.
+Set `log_csv` to true for per-minute sample files in `/var/log/rog-fand/` (kept 30 days).
+
+The installer checks that every file it will copy is there before it stops the running service.
+If a later step fails (a full disk, for instance), it starts the service again and exits with an
+error, so a failed install or update does not leave the fans without it. Run the install again
+after fixing the cause: some files may already be the new ones.
+`sudo rog_fand.py --restore` while the service runs explains that the service restores the
+curves itself when stopped.
 
 `service/install.sh status` shows unit status. `sudo service/install.sh undo` stops the service,
 restores its base, and removes the installation, learned airflow (`state.json`, `state.json.bad`) and sample logs. If a profile
@@ -566,21 +614,54 @@ the panel's offscreen self-test. Not yet run for real: a test, Try, Keep on or T
 
 ## Settings panel
 
-A small local web page (`ui/`) that shows temperatures, fans, the live fan curve, CPU and GPU readings,
-and switches the settings that already exist as scripts.
+A native window (`ui/`, PySide6, run as the desktop user) that shows temperatures, fans, the fan
+service, CPU and GPU readings, and switches the settings that already exist as scripts. The earlier
+web panel (`ui/rog-panel.py`, `ui/index.html`) was removed on 2026-12-04; the window does everything
+it did.
 
-    python3 ui/rog-panel.py              # opens http://127.0.0.1:8765/ (also: ui/rog-panel.desktop)
-    python3 ui/rog-panel.py --no-browser --port 8800
-    python3 ui/rog-panel.py --dry-run    # actions only show the command they would run
+    python3 ui/rog-panel-qt.py           # installed app menu entry: ROG Settings Panel
+    python3 ui/rog-panel-qt.py --dry-run # shows a DRY RUN banner; actions only show the command they would run
+
+The **Status** tab has the readings (every 2 s) and the actions that existed as scripts. Only these
+whitelisted commands can run (`ui/rogcore.py`):
 
 - Fan preset: runs `tools/fans-original.sh`, `fans-ramped.sh`, `fans-mid-max.sh` or `fans-max.sh`; the panel says which one matches the live curve.
 - Jellyfin software interface on/off: `tools/jellyfin-software-ui.sh`; applies at Jellyfin's next start (it is not restarted).
 - CPU cap (40-100) and "Undo CPU profile": run `root-tests/setup-cool-performance.sh` through `pkexec`, so a system dialog asks for the password. The cap is saved for all mapped power modes, including battery overrides, and reapplied by TuneD after reboot. Each mode keeps its existing governor, energy preference and platform settings; an existing stricter CPU limit remains in effect. Applying a cap keeps the currently selected mode. Undo restores the previous mappings, which may include an older Performance-only cap.
-
-- Fan curve editor: pick a profile (defaults to the active one), drag the 8 points per fan on the chart or type temperature (C) and speed (%), then "Apply to <profile>" per fan or "Apply all three". While the fan service runs, applying to Performance is locked (it writes its own base curve, raised to the floors, so an edit would soon be replaced), as are the Status tab's fan presets, which write Performance. Balanced or Quiet is locked only while the service is raising it, and every profile while a calibration run owns the fans; the tab says why. Runs `asusctl fan-curve --mod-profile ... --fan ... --data ...` plus `--enable-fan-curves true`; the server rejects bad curves (8 points, temps 30-100 C strictly increasing, speed non-decreasing, last point at least 40 %). Shows non-blocking warnings (middle fan below 100 % from 70 C, GPU fan below 100 % from 80 C, profile not active). Built-in and custom presets can be loaded into the editor without applying; custom ones are saved in `ui/custom-presets.json` (up to 20). Stored curves are read from `/etc/asusd/fan_curves.ron`.
 - Stall test: 10 s `tools/stall-counter.py`, shows stalls per second; refuses with "internal sound device busy" if the device is in use.
 
-The server listens on 127.0.0.1 only, POSTs need a per-run token, and only the whitelisted commands above can run.
+Commands that need root run as `pkexec /usr/bin/bash <script>` (the cap is passed as an argument:
+`install 70`). The installed panel runs them only when the script is a root-owned file; from a
+checkout they run the checkout's script, and the result says so.
+
+**Fan curves** (`ui/curve_editor.py`). Pick a profile (defaults to the active one), drag the 8 points
+per fan on the chart or type temperature (C) and speed (%), then "Apply to <profile>" per fan or
+"Apply all three".
+- **What it runs:** `asusctl fan-curve --mod-profile ... --fan ... --data ...` plus
+  `--enable-fan-curves true`. Bad curves are rejected first (8 points, temps 30-100 C strictly
+  increasing, speed non-decreasing, last point at least 40 %).
+- **Saved curves:** read from `/etc/asusd/fan_curves.ron` every few seconds. A fan you have not
+  edited follows the saved curve, also when the fan service rewrites it. "Unsaved edits" shows only
+  for your own changes, and those stay until you apply or reload.
+- **Percent and PWM:** speeds are edited in percent and sent as 0-255. A point you did not change is
+  sent back exactly; a changed one is kept between its neighbours, so a curve that looks valid is
+  accepted.
+- **Locks, with the reason shown in the tab:**
+  - Performance, and the Status tab's fan presets (which write Performance), while the fan service
+    manages it: the service writes its own base curve, raised to the floors, so an edit would soon
+    be replaced. With the service in **Off** it leaves the curve alone, so applying is allowed; the
+    tab warns that the curve lasts until the service leaves Off, restarts, the laptop sleeps or the profile changes.
+  - Performance while the service's status is stale or unreadable (the panel cannot tell who owns
+    the curve).
+  - Balanced or Quiet while the service is raising it, or while it still has to hand that
+    profile's own curves back ("Switch to Balanced once …"; services that report `pending_restore`).
+  - Every profile while a calibration run owns the fans.
+- **Warnings (not blocking):** middle fan below 70 % from 62 C or any fan below 80 % from 72 C in
+  Performance, and editing a profile that is not active.
+- **Presets:** built-in and custom presets can be loaded into the editor without applying. Custom
+  ones (up to 20) are saved in `ui/custom-presets.json`, or
+  `~/.config/rog-settings-panel/custom-presets.json` for the installed panel. An entry that is not
+  three valid curves is skipped.
 
 
 The all-mode cap helper is `root-tests/cpu_cap_profiles.py`; keep it beside the shell script when
@@ -598,10 +679,13 @@ startup, mode changes, battery selection, reapply, failures and both undo paths:
 /usr/bin/python3 -IB root-tests/test_cpu_cap.py
 ```
 
-The native panel opens on the **Overview**:
-- **Fan service:** its mode, with **Apply mode** (waits for acknowledgement from the service) and
-  **Preview live sensors** (runs the controller read-only in your desktop session, also before
-  installation).
+The panel opens on the **Overview**:
+- **Fan service:** its mode, with **Apply mode** (waits for acknowledgement from the service; if
+  none comes, the control goes back to the mode in effect) and **Preview live sensors** (runs the
+  controller read-only in your desktop session, also before installation). While a calibration or
+  the USB audio fix test holds the mode, the control and the tray's mode menu are disabled and say
+  so. If the status is stale or unreadable, the line under the heading says why (for example
+  which field is missing).
 - **Fans:** each fan's live speed (from the fan sensors, so it shows without the service too, as rpm
   and percent of that fan's full speed) beside its requested floor.
 - **Audio and heat input:** smoothed heat input, USB drops per device and **Learned airflow**: the
@@ -609,7 +693,10 @@ The native panel opens on the **Overview**:
   evidence says there (`Safe from ~+15 (90% +30) · 2 drops in 14 h`: the breaking point, the level
   proven by clean hours alone, and the recent drops and streaming hours, both fading), when the
   next step down or the next try below the breaking point is due, and up to four other situations
-  with airflow added. All in points over the three fans together.
+  with airflow added. All in points over the three fans together. A situation that has never
+  streamed audio reads `No evidence here yet` (or `Assumed +15, untested here`), not "safe". A
+  level taken over from a cooler situation reads `+120 taken from a cooler situation · here: 0
+  drops in 5.4 h`, so this situation's own figures are not mistaken for its reason.
 - **Sensors:** CPU, GPU, board and power cards. Each value has a five-minute sparkline and a
   **Warm** or **Hot** badge from that sensor's own limits. The board card shows SEN3 (with the
   firmware's 75 C hot and 80 C critical trip points), both memory modules, the Ethernet chip, the
@@ -627,14 +714,30 @@ The native panel opens on the **Overview**:
   the fan service to Off, runs auto-tune in the Calibrate tab and gives the previous mode back
   afterwards; a finished run asks you to review its table. **Not now** (or the Settings tab) stops
   the suggestion; afterwards the card is one line saying when and how the laptop was calibrated,
-  with **Calibrate…** to run it again.
+  with **Calibrate…** to run it again. If the table you wrote came from a run in which every step
+  was clean, the line adds "but no step ever dropped: unproven for daily use" (the panel remembers
+  this in its own settings, for the table it wrote).
 
 **Calibrate** offers Observe, Light, Heavy and Custom sessions under your current workload, plus
-quick and full auto-tune. Observe measures stalls using the internal sound device. For a stepped
-run, select Performance and set the fan service to **Off · base curve** on the Overview first. The calibration tool holds control through restoration
+quick and full auto-tune. Observe measures stalls using the internal sound device. A stepped run
+needs Performance; Start session asks, switches the fan service to **Off · base curve** itself and
+gives the mode back afterwards. The calibration tool holds control through restoration
 of the saved Performance curves and their enable flags. You can cancel a run, inspect per-step
 mean and peak stalls, and export the complete or partial sample CSV. Quitting the panel during a
 run waits for cleanup; closing the window only hides it to the tray. In panel dry-run mode, the start button previews the command.
+
+- **Cancel and Force stop.** Cancel asks the tool to restore the curves and exit. If it has not
+  exited after a minute, **Force stop** appears: it ends the run at once, without that cleanup.
+  The fan service writes its own curve again at its next sample once its mode is back.
+- **The borrowed fan mode always comes back** (`ui/mode_loan.py`, shared with the USB audio fix
+  test). Before the panel requests Off it notes the mode to give back in
+  `~/.local/state/rog-settings-panel/mode-loan.json`. Giving back is repeated until the service
+  reports a mode other than Off, also while its status is stale. Quitting while the panel still
+  waits for Off calls the run off and gives the mode back at once. A panel that was killed leaves
+  the note behind; the next panel start finds it and, if the service is still in Off, restores
+  the mode. Choosing a mode yourself in the meantime wins.
+- **A killed panel ends the run.** The calibration tool and the stall monitor's `aplay` are
+  started so that they get SIGTERM when the panel dies; the tool then restores the fan curves.
 
 Calibration also reports temperature trends for the board, CPU and GPU, actual fan-speed
 stabilization, and estimated cooling onset. Hover over the **Thermal response** or **Assessment**
@@ -700,6 +803,9 @@ Levels run coolest first:
     `.rog-fand-ioload` directory on a filesystem of that disk you can write to with 4 GiB free.
   - It is deleted as soon as it is open, so nothing is left even after a crash.
   - Reading pauses while an SSD is at 75 C or hotter and resumes at 70 C.
+  - A step whose judged window measured less than half of its SSD target was judged without the
+    load. It is reported as "clean, but SSD load not delivered", the level and the proposal say
+    so (`load_delivered` in the results), and that part of the table may be too quiet.
   - A disk without a usable filesystem is skipped. With none at all the run shows a warning and
     continues without SSD reads.
   - Standalone, `--control` reads new rates from standard input (one MB/s number per line) and
@@ -728,6 +834,11 @@ Each level searches from quiet to loud:
 - **Why this order.** Light load can need higher floors than heavy load: under heavy load the saved
   curve already runs the fans fast because the CPU and GPU are hot. The table never lets floors
   fall as GPU power rises, so heavy load keeps at least the light-load floors.
+- **Table rows.** A level's floors apply up to the next multiple of 5 W above the GPU power
+  measured at it; the next row starts there. (Rounding down, an idle measured at 18.3 W gave a
+  second row from 15 W, and real idle ran the next level's floors.)
+- **USB drops** are read from the service's running totals per device, so a status sample the
+  tool misses while it is busy no longer loses its drops.
 
 Silence plays to the Volt 2 through PipeWire so the USB link stays busy. Hard stops: CPU 95 C, GPU 85 C, board 90 C,
 battery power, or the profile leaving Performance; any stop or cancel ends the load and restores
@@ -902,12 +1013,17 @@ password dialog appears. Nothing installs without it. The updater:
 - checks that the tag is a published `vX.Y.Z` release (pre-releases count) and newer than the
   installed `/usr/local/lib/rog-fand/VERSION`, so it never downgrades;
 - downloads the release archive and unpacks it with Python's `data` filter, which blocks absolute
-  paths, links out of the tree, devices and set-id bits;
-- requires the release's `VERSION` file to match the tag, and every Python file to compile;
-- runs that release's `service/install.sh install`, which restarts `rog-fand`.
+  paths, links out of the tree, devices and set-id bits, and refuses an archive that would
+  unpack to more than 64 MB;
+- requires the release's `VERSION` file to match the tag, every Python file to compile, and every
+  file its `install.sh` lists for installation to be present;
+- runs that release's `service/install.sh install`, which restarts `rog-fand` (and starts the old
+  service again if the install fails part-way).
 
-The panel then restarts itself on the new version. Updates are not offered during a calibration,
-or when the installed version is unknown (no `VERSION` file, so installs older than v0.2.0).
+The panel then restarts itself on the new version (if a run started meanwhile, once it has
+finished). Updates are not offered during a calibration, a USB audio fix test or change, while a
+fan table is being written or another panel action runs (installing stops `rog-fand`), or when the
+installed version is unknown (no `VERSION` file, so installs older than v0.2.0).
 
     python3 service/rog_update.py latest                  # newest release vs installed, as JSON
     python3 service/rog_update.py install v0.2.0 --dry-run  # download and verify only, no root
@@ -919,32 +1035,47 @@ Releasing:
 3. Set `VERSION` on main to the next development version (`0.3.0-dev`), so checkouts installed
    from main stay older than the next release.
 
-Native version (PySide6, launched as the desktop user):
-
-    python3 ui/rog-panel-qt.py           # installed app menu entry: ROG Settings Panel
-    python3 ui/rog-panel-qt.py --dry-run # shows a DRY RUN banner; actions only show the command they would run
-
-It does the same as the web panel (readings every 2 s, presets, Jellyfin, CPU cap, stall test, fan-curve editor with
-presets) using the same code (`ui/rogcore.py`), plus a "Monitor" tab: a live stall monitor (plays silence on the
-internal sound device while on, so the internal speakers cannot play other sound; chart of stalls/s with the board
+**Monitor** tab: a live stall monitor (`ui/stall_monitor.py`; plays silence on the internal sound
+device while on, so the internal speakers cannot play other sound; chart of stalls/s with the board
 sensor temperature), the [USB audio driver fix](#usb-audio-driver-fix-playback_urb_fixup) card, and an
 on-demand "Check USB drops" (root, `pkexec`, runs `root-tests/usb-drop-count.sh`).
-The web version still works unchanged. `ui/test_qt_offscreen.py` is an offscreen self-test (dry run only).
 
-Checked on 2026-11-16: page rendering and polling in a browser; every button in `--dry-run`;
+How the panel is put together:
+- **One status reader** (`ui/service_watch.py`) reads `/run/rog-fand/status.json` every 2 s for the
+  tray, the Overview, the curve locks, the calibration tab and the USB card. It checks the shape
+  of the status but not the limits the panel uses for what it writes itself, so a service with a
+  longer fan table or wider learning bands still reads fine.
+- **One command runner** (`ui/commands.py`) runs every helper as a child process, never on a worker
+  thread. Quit stops what can be stopped: a command still at its password dialog, or one running as
+  you. A root helper that has already started its work cannot be stopped; quitting waits up to 3 s
+  and then leaves it to finish (its output goes to a file, not a pipe to the panel).
+- **Signals:** SIGINT, SIGTERM and SIGHUP all quit the same way as the tray's Quit.
+
+Tests (offscreen, dry run only; none touches the fans, the fan service or a password dialog):
+
+    python3 -B ui/test_qt_offscreen.py   # the whole window, tab by tab
+    python3 -B ui/test_panel_logic.py    # curve editor rules, status reading, locks, presets, the borrowed mode
+    python3 -B ui/test_contract.py       # values the panel repeats from service/rog_fand.py still match
+    python3 -B ui/test_sensor_scan.py
+
+Checked on 2026-11-16 with the web panel that came first: every button in `--dry-run`;
 for real, re-applying the active fan preset, turning the Jellyfin setting on when already on, and
 the "device busy" refusal of the stall test. Not yet exercised for real: the CPU cap and undo
 (password dialog), a full stall-test run, switching to a different fan preset, and the launcher.
 
-Fan-curve editor, checked on 2026-11-16 in a browser: charts render for all three fans, dragging a
-point moves it and updates the number boxes, typed values update the chart, "Unsaved edits" and
-the crackle warning appear, "Reload from saved" restores, presets save and delete, and Apply in
-`--dry-run` sends the expected asusctl commands. For real: one apply of the CPU fan's unchanged
-saved curve (no change to the live curves). Not yet exercised for real: applying an edited curve,
-and editing the Balanced or Quiet profile.
+Fan-curve editor, checked on 2026-11-16 (then in the web panel): charts render for all three fans,
+dragging a point moves it and updates the number boxes, typed values update the chart, "Unsaved
+edits" and the crackle warning appear, "Reload from saved" restores, presets save and delete, and
+Apply in `--dry-run` sends the expected asusctl commands. For real: one apply of the CPU fan's
+unchanged saved curve (no change to the live curves). Not yet exercised for real: applying an
+edited curve, and editing the Balanced or Quiet profile.
 
-Native window, checked on 2026-11-16: runs on the KDE desktop from the menu entry (the web panel's
-menu entry was removed; `ui/rog-panel.desktop` is still in the folder). Offscreen self-test
+Changed on 2026-12-04 and checked only by the offscreen tests, not yet for real: the editor
+following the saved curve, the borrowed fan mode and its recovery after a killed panel, Force stop,
+quitting while a helper runs, the hardened `pkexec` commands (CPU cap as an argument), and the
+locks for Off, stale status and `pending_restore`.
+
+Native window, checked on 2026-11-16: runs on the KDE desktop from the menu entry. Offscreen self-test
 `ui/test_qt_offscreen.py` passes. Real stall-monitor runs: clean readings (about 0.1 stalls/s),
 aplay stopped on Stop and on window close, refusal when the internal sound device is busy, and a
 clear message when aplay dies on its own. Fixed: the first one or two seconds after Start showed a

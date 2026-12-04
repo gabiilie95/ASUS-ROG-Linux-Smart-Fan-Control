@@ -8,16 +8,42 @@ state=/var/lib/rog-fand
 unit=/etc/systemd/system/rog-fand.service
 usb_audio_conf=/etc/modprobe.d/rog-fand-usb-audio.conf   # written only by the panel's Keep on
 launcher=/usr/local/share/applications/rog-panel-qt.desktop
+# Everything that is installed. rog_update.py reads these two lists from a release's install.sh to
+# check the download before anything is touched: keep them as plain NAME=( ... ) assignments.
+service_files=(rog_fand.py rog_learn.py rog_sensors.py rog_update.py rog_usbaudio.py config.example.json)
 panel_files=(ui/{rog-panel-qt,rogcore,fan_auto,fan_calibration,fan_tray,panel_settings,sensor_scan,charts,calibration_card,usb_fix}.py
+             ui/{commands,curve_editor,mode_loan,service_watch,stall_monitor}.py
              tools/{fan-calibrate,fan_analysis,stall-counter,autotune,gpuload,ioload,noise_meter}.py tools/loadgen.c
              tools/fans-{balanced,max,mid-max,original,ramped}.sh
              tools/jellyfin-software-ui.sh root-tests/{setup-cool-performance,usb-drop-count}.sh
              root-tests/cpu_cap_profiles.py)
 tmp=
+restart=
 cleanup() {
+    status=$?
     if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi
+    # An install that fails after stopping the service must not leave the fans without it.
+    if [[ -n $restart && $status -ne 0 ]]; then
+        echo "Install failed (see above); starting the fan service again." >&2
+        systemctl start rog-fand.service || echo "rog-fand.service did not start; run the install again." >&2
+    fi
 }
 trap cleanup EXIT
+
+# Every file the install copies, checked before anything is stopped or replaced.
+check_sources() {
+    local missing=() file
+    for file in "${panel_files[@]}" ui/rog-panel-qt.desktop VERSION; do
+        if [[ ! -f $src/../$file ]]; then missing+=("$file"); fi
+    done
+    for file in "${service_files[@]}" rog-fand.service; do
+        if [[ ! -f $src/$file ]]; then missing+=("service/$file"); fi
+    done
+    if (( ${#missing[@]} )); then
+        echo "Incomplete checkout; nothing was changed. Missing: ${missing[*]}" >&2
+        exit 1
+    fi
+}
 
 copy_atomic() {
     tmp=$(mktemp -- "$(dirname -- "$2")/.rog-fand.XXXXXXXX")
@@ -42,9 +68,13 @@ case "${1:-}" in
         desk_home=
         if [[ -n $desk_user ]]; then desk_home=$(getent passwd "$desk_user" | cut -d: -f6); fi
         if [[ $1 == install ]]; then
+            check_sources
             install -d -o root -g root -m 0755 -- "$app" "$etc"
             install -d -o root -g root -m 0700 -- "$state"
-            if [[ -f $unit ]]; then systemctl stop rog-fand.service; fi
+            if [[ -f $unit ]]; then
+                if systemctl is-active --quiet rog-fand.service; then restart=1; fi
+                systemctl stop rog-fand.service
+            fi
             install -d -o root -g root -m 0755 -- "$app"/{ui,tools,root-tests} /usr/local/share/applications
             for file in "${panel_files[@]}"; do
                 copy_atomic "$src/../$file" "$app/$file"
@@ -55,7 +85,7 @@ case "${1:-}" in
                 echo "note: $desk_home/.local/share/applications/rog-panel-qt.desktop hides the installed" \
                      "launcher in the menu; remove it to use the installed panel." >&2
             fi
-            for file in rog_fand.py rog_sensors.py rog_update.py rog_usbaudio.py config.example.json; do
+            for file in "${service_files[@]}"; do
                 copy_atomic "$src/$file" "$app/$file"
             done
             if [[ ! -e $etc/config.json ]]; then
@@ -81,6 +111,7 @@ PY
             copy_atomic "$src/rog-fand.service" "$unit"
             systemctl daemon-reload
             systemctl enable --now rog-fand.service
+            restart=
             # Last, so an interrupted install is offered again by the updater.
             copy_atomic "$src/../VERSION" "$app/VERSION"
         else
@@ -96,8 +127,8 @@ PY
             fi
             if [[ -f $unit ]]; then systemctl disable rog-fand.service; fi
             for file in "${panel_files[@]}"; do rm -f -- "$app/$file"; done
-            rm -f -- "$launcher" "$unit" "$app/rog_fand.py" "$app/rog_sensors.py" "$app/rog_update.py" \
-                  "$app/rog_usbaudio.py" "$app/config.example.json" "$app/VERSION"
+            for file in "${service_files[@]}"; do rm -f -- "$app/$file"; done
+            rm -f -- "$launcher" "$unit" "$app/VERSION"
             if [[ -f $usb_audio_conf ]]; then
                 rm -f -- "$usb_audio_conf"
                 echo "note: removed the USB audio driver fix ($usb_audio_conf); the driver keeps it" \

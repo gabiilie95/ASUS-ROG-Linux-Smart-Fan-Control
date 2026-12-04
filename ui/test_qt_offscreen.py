@@ -14,12 +14,17 @@ from datetime import datetime, timezone
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 OUT = tempfile.mkdtemp(prefix="rog-qt-offscreen-")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(OUT, "config")   # tray settings and start at login
+os.environ["XDG_STATE_HOME"] = os.path.join(OUT, "state")     # the borrowed fan mode
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import rogcore as core  # noqa: E402
 import fan_auto  # noqa: E402
 import fan_tray  # noqa: E402
 import panel_settings  # noqa: E402
+import commands  # noqa: E402
+import curve_editor  # noqa: E402
+import fan_calibration  # noqa: E402
+import mode_loan  # noqa: E402
 from PySide6.QtCore import Qt, QPoint, QTimer, QSaveFile, QIODevice  # noqa: E402
 from PySide6.QtGui import QGuiApplication, QIcon  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
@@ -28,6 +33,21 @@ from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 core.PRESET_FILE = os.path.join(OUT, "custom-presets.json")
 core.FAND_RUN = Path(OUT) / "run"
 core.FAND_UNIT = Path(OUT) / "rog-fand.service"
+mode_loan.LOAN_FILE = Path(OUT) / "state" / "mode-loan.json"
+commands.CAPTURE_DIR = OUT
+
+
+class NoDetach:
+    """The updater restarts the panel with QProcess.startDetached: a test must never start one."""
+    calls = []
+
+    @staticmethod
+    def startDetached(*args):
+        NoDetach.calls.append(args)
+        return True, 0
+
+
+panel_settings.QProcess = NoDetach
 fails = []
 
 
@@ -64,6 +84,15 @@ def publish(path, text):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
         out.write(text)
     os.replace(out.name, path)
+
+
+@contextlib.contextmanager
+def service_is(w, state, sample, reason=None):
+    """The whole panel sees this fan service state: the window's watcher and every direct reader."""
+    with patch.object(core, "fan_service_detail", return_value=(state, sample, reason)):
+        w.watch.poll()
+        yield
+    w.watch.poll()
 
 
 def service_tabs(w, q):
@@ -544,7 +573,7 @@ def overview_tests(w):
     state = dict(off=False)
     requests = []
 
-    def request(mode):
+    def request(mode, **_):
         requests.append(mode)
         state["off"] = mode == "off"
 
@@ -553,7 +582,7 @@ def overview_tests(w):
     box.question.return_value = "yes"
     cal.dry_run = False
     with contextlib.ExitStack() as stack:
-        stack.enter_context(patch.object(core, "fan_service", return_value=("Running", sample)))
+        stack.enter_context(service_is(w, "Running", sample))
         stack.enter_context(patch.object(core, "request_fan_mode", side_effect=request))
         stack.enter_context(patch.object(core, "manual_fan_problem",
                                          side_effect=lambda *a: None if state["off"] else "Set Off first"))
@@ -563,29 +592,33 @@ def overview_tests(w):
         card.startRequested.emit("quick")
         check(cal.chipset.isChecked(), "setup start: chipset load is on, whatever the Calibrate tab had")
         check(w.tabs.currentWidget() is w.cal_scroll and cal.preset.currentText() == fan_calibration.QUICK_AUTOTUNE
-              and requests == ["off"] and cal.mode_timer.isActive(), "setup start: asks, then requests Off")
-        check(wait_for(lambda: not cal.mode_timer.isActive(), 3000) and begin.call_args.kwargs == dict(confirmed=True)
-              and cal.restore_mode == "auto" and "about 40-80 minutes" in box.question.call_args.args[2]
+              and requests == ["off"] and cal.switching and mode_loan.read_loan() == "auto",
+              "setup start: asks, notes the mode to give back on disk, then requests Off")
+        check(not auto.mode.isEnabled() and "calibration run holds" in auto.mode.toolTip(),
+              "the Overview's mode control is held while a run waits for Off")
+        check(wait_for(lambda: not cal.switching, 3000) and begin.call_args.kwargs == dict(confirmed=True)
+              and w.loan.mode == "auto" and "about 40-80 minutes" in box.question.call_args.args[2]
               and "switches to Off" in box.question.call_args.args[2], "setup start: begins once Off is acknowledged")
         cal.give_back_mode()
-        check(requests == ["off", "auto"] and cal.restore_mode is None, "the previous mode comes back after the run")
+        check(requests == ["off", "auto"] and w.loan.mode is None, "the previous mode comes back after the run %r %r %r" % (requests, w.loan.mode, w.loan.problem))
         requests.clear()
         box.question.return_value = "no"
         card.startRequested.emit("full")
-        check(requests == [] and not cal.mode_timer.isActive() and cal.preset.currentText() == fan_calibration.AUTOTUNE,
+        check(requests == [] and not cal.switching and cal.preset.currentText() == fan_calibration.AUTOTUNE,
               "declining the question changes nothing")
         box.question.return_value = "yes"
         stack.enter_context(patch.object(fan_calibration, "OFF_WAIT_S", 0.3))
         stack.enter_context(patch.object(core, "manual_fan_problem", return_value="Set Off first"))
         card.startRequested.emit("full")
-        check(wait_for(lambda: not cal.mode_timer.isActive(), 3000) and requests == ["off", "auto"]
+        check(wait_for(lambda: not cal.switching, 3000) and requests == ["off", "auto"]
               and "did not switch to Off" in cal.message.text(), "no acknowledgement: not started, mode given back")
+    w.loan.forget()
     # ---- Start session in the Calibrate tab switches to Off the same way (after a stopped run too) ----
     state["off"] = False
     requests.clear()
     box.question.reset_mock()
     with contextlib.ExitStack() as stack:
-        stack.enter_context(patch.object(core, "fan_service", return_value=("Running", sample)))
+        stack.enter_context(service_is(w, "Running", sample))
         stack.enter_context(patch.object(core, "request_fan_mode", side_effect=request))
         stack.enter_context(patch.object(core, "manual_fan_problem",
                                          side_effect=lambda *a: None if state["off"] else "Set Off first"))
@@ -593,7 +626,7 @@ def overview_tests(w):
         begin = stack.enter_context(patch.object(cal, "begin", return_value=True))
         cal.preset.setCurrentText(fan_calibration.QUICK_AUTOTUNE)
         cal.start.click()
-        check(requests == ["off"] and wait_for(lambda: not cal.mode_timer.isActive(), 3000)
+        check(requests == ["off"] and wait_for(lambda: not cal.switching, 3000)
               and begin.call_args.kwargs == dict(confirmed=True) and "40-80" in box.question.call_args.args[2],
               "Start session: auto-tune switches to Off itself instead of refusing")
         cal.give_back_mode()
@@ -602,7 +635,7 @@ def overview_tests(w):
         cal.preset.setCurrentText("Heavy")
         cal.start.click()
         check(box.question.call_args.args[1] == "Set the fan service to Off?" and requests == ["off"]
-              and wait_for(lambda: not cal.mode_timer.isActive(), 3000) and cal.restore_mode == "auto",
+              and wait_for(lambda: not cal.switching, 3000) and w.loan.mode == "auto",
               "Start session: a stepped run asks, switches to Off and will give the mode back")
         cal.give_back_mode()
         requests.clear()
@@ -610,6 +643,7 @@ def overview_tests(w):
         cal.preset.setCurrentText("Observe")
         cal.start.click()
         check(requests == [] and begin.call_count == 1, "Observe leaves the fan service alone")
+    w.loan.forget()
     cal.dry_run = True
     with patch.object(core, "log_dir", return_value=Path(OUT) / "logs"):
         cal.preset.setCurrentText(fan_calibration.QUICK_AUTOTUNE)
@@ -722,8 +756,8 @@ def usb_fix_tests(w):
     card.dry_run = False
     with patch.object(module, "state", return_value=usb_state()), \
             patch.object(core, "root_owned", return_value=True), \
-            patch.object(core, "fan_service", return_value=("Running", {"mode": "auto"})), \
-            patch.object(core, "request_fan_mode", side_effect=requests.append), \
+            service_is(w, "Running", fand_sample(mode="auto")), \
+            patch.object(core, "request_fan_mode", side_effect=lambda mode, **_: requests.append(mode)), \
             patch.object(q_message_box(), "question", return_value=q_message_box().Yes):
         card.refresh()
         card.device.setCurrentIndex(1)
@@ -749,6 +783,7 @@ def usb_fix_tests(w):
             card.test.click()
             check(wait_for(lambda: not card.running) and "Test stopped" in card.message.text()
                   and requests[-1] == "auto", "usb fix: stopping puts things back")
+    w.loan.forget()
     card.dry_run = True
     card.runningChanged.disconnect(running.append)
     card.refresh()
@@ -858,9 +893,10 @@ def tray_model_tests():
                  next_down_s=None, cells={})
     check(fan_auto.learned_text(fand_sample(learning=fresh)).splitlines() == [
               "Now: <25 W · <55 °C  +0/0/0", "Safe from ~+0 (90% not proven yet) · 1 drop in 0 h", "Nothing added here"]
-          and fan_auto.learned_text(fand_sample(learning=dict(fresh, level=120, added=[45, 40, 35], inherited=120)))
-          .splitlines()[2] == "Follows a cooler situation",
-          "learned airflow: nothing added, and a level taken over from a cooler situation")
+          and fan_auto.learned_text(fand_sample(learning=dict(
+              {k: v for k, v in fresh.items() if k not in ("estimate", "proven", "stream_h", "evidence_drops")},
+              level=120, added=[45, 40, 35], inherited=120))).splitlines()[1] == "Follows a cooler situation",
+          "learned airflow: nothing added, and a level taken over from a cooler situation (older service)")
     for bad in (dict(estimate=305), dict(estimate="15"), dict(proven=-5), dict(stream_h=-1), dict(evidence_drops="2"),
                 dict(evidence_drops=float("inf")), dict(inherited=400), dict(confidence="high"),
                 dict(cells={"0|0": dict(level=30, estimate=1000)}), dict(cells={"0|0": dict(level=30, stream_h=-2)})):
@@ -1086,7 +1122,7 @@ def settings_tests(w, tray, shown):
     old = tray
     w.hide()
     tab.boxes["tray"].setChecked(False)
-    check(w.tray is None and not old.tray.isVisible() and not old.timer.isActive() and w.isVisible()
+    check(w.tray is None and not old.tray.isVisible() and old.removed and w.isVisible()
           and not tab.boxes["notifications"].isEnabled() and not tab.boxes["close_to_tray"].isEnabled(),
           "settings: tray icon off removes it and shows the hidden window")
     check(w.windowIcon().name() == "asus_notif_red", "icon: window back to the red logo without the tray")
@@ -1211,8 +1247,17 @@ def tray_tests(w):
     w.dry_run = False   # the control directory is the test fixture
     tray.update_menu()
     check(tray.mode_menu.isEnabled() and tray.mode_acts["auto"].isChecked(), "tray: mode menu follows the service")
+    with patch.object(w.usb_fix, "process", True):
+        tray.update_menu()
+        check(not tray.mode_menu.isEnabled() and "holds the fan mode" in tray.mode_menu.toolTip(),
+              "tray: the mode menu is held during a USB audio fix test")
+    tray.update_menu()
+    mode_loan.write_loan("auto")
+    w.loan.returning = "auto"
     tray.mode_acts["preset:heavy"].trigger()
     check((core.FAND_RUN / "control" / "mode").read_text() == "preset:heavy\n", "tray: mode request published")
+    check(w.loan.returning is None and mode_loan.read_loan() is None,
+          "tray: a mode chosen by hand ends a pending give-back")
     publish(status, json.dumps(fand_sample(mode="preset:heavy")))
     tray.poll()
     check(tray.colour == "blue" and not shown, "tray: own mode change without a notification")
@@ -1220,7 +1265,7 @@ def tray_tests(w):
     publish(status, json.dumps(fand_sample(mode="auto")))
     w.dry_run = True
     tray.toggle_monitor()
-    check(w.mon_proc is None and shown and shown[-1][0] == "Stall monitor not started", "tray: dry-run monitor refused")
+    check(w.monitor.proc is None and shown and shown[-1][0] == "Stall monitor not started", "tray: dry-run monitor refused")
     w.show()
     pump(100)
     check(w.timer.isActive() and w.auto_tab.timer.isActive(), "window: status timers run while shown")
@@ -1228,7 +1273,7 @@ def tray_tests(w):
     w.close()
     pump(100)
     check(not w.isVisible() and not w.quitting and not w.timer.isActive() and not w.auto_tab.timer.isActive()
-          and tray.timer.isActive(), "window: close hides to the tray and pauses the window's timers")
+          and w.watch.timer.isActive(), "window: close hides to the tray and pauses the window's timers")
     check(shown[-1][0] == "Still running in the tray", "window: hiding to the tray is announced")
     tray.toggle_panel()
     pump(100)
@@ -1239,7 +1284,7 @@ def tray_tests(w):
     quits = []
     with patch.object(QApplication, "quit", side_effect=lambda: quits.append(1)):
         tray.menu.actions()[-1].trigger()
-    check(quits and w.quitting and not tray.timer.isActive() and not w.isVisible(), "tray: Quit shuts down and quits")
+    check(quits and w.quitting and tray.removed and not w.isVisible(), "tray: Quit shuts down and quits")
     status.unlink()
 
 
@@ -1256,8 +1301,8 @@ def main():
     check(w.height() <= 800 and w.width() <= 1280, "window fits 1280x800 (%dx%d)" % (w.width(), w.height()))
     check(wait_for(lambda: w.first_status), "first status refresh arrived")
     check("DRY RUN" in w.banner.text(), "DRY RUN banner visible")
-    check(w.ed_built, "editor built from stored curves (needs /etc/asusd/fan_curves.ron)")
-    if not w.ed_built:
+    check(w.editor.built, "editor built from stored curves (needs /etc/asusd/fan_curves.ron)")
+    if not w.editor.built:
         return finish(w)
     pump(300)
     service_tabs(w, q)
@@ -1282,10 +1327,10 @@ def main():
     for i in range(0, 330):
         extra = 0 if i < 100 else int(40 * (1 + math.sin(i / 15.0)))
         base += 6 + extra
-        w.monitor_feed(base, 1000.0 + i, 70 + 12 * math.sin(i / 60.0))
-    check(len(w.mon_samples) == 300, "rolling window keeps 300 samples")
-    check("Peak" in w.mon_stats.text() and "n/a" not in w.mon_stats.text(), "peak and average shown: " + w.mon_stats.text())
-    check(w.mon_proc is None, "no aplay was started")
+        w.monitor.feed(base, 1000.0 + i, 70 + 12 * math.sin(i / 60.0))
+    check(len(w.monitor.samples) == 300, "rolling window keeps 300 samples")
+    check("Peak" in w.monitor.stats.text() and "n/a" not in w.monitor.stats.text(), "peak and average shown: " + w.monitor.stats.text())
+    check(w.monitor.proc is None, "no aplay was started")
 
     # ---- USB check parsing (canned stdout) ----
     ok = ('USBDROP bus=1 dev=12 path=1-1.4.3 name="Volt 2" packets=239990 skipped=22718 pct=9.47 events=2522 events_per_s=84.07\n'
@@ -1306,14 +1351,16 @@ def main():
     # dry-run button
     w.usb_btn.click()
     check(wait_for(lambda: "usb-drop-count.sh" in w.out.toPlainText() and not w.acting), "usb check dry run shows command")
-    check("pkexec bash" in w.out.toPlainText() and w.out.toPlainText().count("dry run") >= 1, "usb dry-run text: pkexec bash ...")
+    check("pkexec /usr/bin/bash" in w.out.toPlainText() and w.out.toPlainText().count("dry run") >= 1
+          and "from this checkout" in w.out.toPlainText(),
+          "usb dry-run text: pkexec with an absolute bash, and a note that the checkout's script runs")
     # start monitor in dry run must not run aplay
     busy_before = core.sound_device_busy()
-    w.mon_btn.click()
+    w.monitor.button.click()
     if busy_before:   # e.g. a real panel's monitor is running: the refusal path is what must show
-        check(w.mon_proc is None and "busy" in w.out.toPlainText(), "dry-run monitor start refuses while the device is busy")
+        check(w.monitor.proc is None and "busy" in w.out.toPlainText(), "dry-run monitor start refuses while the device is busy")
     else:
-        check(w.mon_proc is None and "aplay" in w.out.toPlainText(), "dry-run monitor start only shows the aplay command")
+        check(w.monitor.proc is None and "aplay" in w.out.toPlainText(), "dry-run monitor start only shows the aplay command")
 
     # ---- screenshots of status and editor ----
     w.tabs.setCurrentIndex(1)
@@ -1324,29 +1371,30 @@ def main():
     screenshot(w, "2-fan-curves.png")
 
     # ---- drag a point on the CPU chart ----
-    ch = w.charts["cpu"]
+    ed = w.editor
+    ch = ed.charts["cpu"]
     i = 3
-    before = list(w.ed["cpu"][i])
-    nxt = w.ed["cpu"][i + 1][0]
+    before = list(ed.model.ed["cpu"][i])
+    nxt = ed.model.ed["cpu"][i + 1][0]
     tt = before[0] + 1 if before[0] + 1 < nxt else before[0] - 1
-    vv = min(w.ed["cpu"][i + 1][1], before[1] + 5)
+    vv = min(ed.model.ed["cpu"][i + 1][1], before[1] + 5)
     start = ch.point_pos(i).toPoint()
     end = QPoint(round(ch.x_of(tt)), round(ch.y_of(vv)))
     QTest.mousePress(ch, Qt.LeftButton, Qt.NoModifier, start)
     QTest.mouseMove(ch, QPoint((start.x() + end.x()) // 2, (start.y() + end.y()) // 2))
     QTest.mouseMove(ch, end)
     QTest.mouseRelease(ch, Qt.LeftButton, Qt.NoModifier, end)
-    after = w.ed["cpu"][i]
-    a, b = w.spins["cpu"][i]
+    after = ed.model.ed["cpu"][i]
+    a, b = ed.spins["cpu"][i]
     check(after[:2] != before[:2], "drag moved point %s -> %s" % (before[:2], after[:2]))
     check(a.value() == after[0] and b.value() == after[1], "spin boxes follow drag (%d C, %d %%)" % (a.value(), b.value()))
-    check(w.dirty_lbl["cpu"].isVisibleTo(w), "unsaved-edit marker shown after drag")
-    ts = [p[0] for p in w.ed["cpu"]]
+    check(ed.dirty_lbl["cpu"].isVisibleTo(w), "unsaved-edit marker shown after drag")
+    ts = [p[0] for p in ed.model.ed["cpu"]]
     check(all(x < y for x, y in zip(ts, ts[1:])), "temperatures still strictly increasing")
 
     # ---- spin box edit moves the point ----
-    a2, b2 = w.spins["gpu"][2]
-    g = w.ed["gpu"]
+    a2, b2 = ed.spins["gpu"][2]
+    g = ed.model.ed["gpu"]
     newt = g[2][0] + 1 if g[2][0] + 1 < g[3][0] else g[2][0] - 1
     a2.setValue(newt)
     check(g[2][0] == newt, "spin edit moved the point to %d C" % newt)
@@ -1354,10 +1402,10 @@ def main():
     check(g[2][0] < g[3][0], "spin edit clamps against neighbour (%d < %d)" % (g[2][0], g[3][0]))
     check(a2.value() == g[2][0], "spin box shows the clamped value")
     # pwm preserved while percent untouched
-    w.on_reload()
-    sv = w.stored[w.ed_prof]["mid"]["points"]
-    check(w.send_pts("mid") == [list(x) for x in sv], "unchanged curve sends the exact stored pwm values")
-    check(not w.dirty_lbl["cpu"].isVisibleTo(w), "reload clears unsaved marker")
+    ed.on_reload()
+    sv = ed.model.stored[ed.model.profile]["mid"]["points"]
+    check(ed.model.send_pts("mid") == [list(x) for x in sv], "unchanged curve sends the exact stored pwm values")
+    check(not ed.dirty_lbl["cpu"].isVisibleTo(w), "reload clears unsaved marker")
     screenshot(w, "2b-fan-curves-after-reload.png")
 
     # ---- fan preset click ----
@@ -1371,64 +1419,320 @@ def main():
 
     # ---- per-fan apply ----
     w.tabs.setCurrentIndex(2)
-    w.apply_btns["cpu"].click()
-    exp = ",".join("%dc:%d" % tuple(p) for p in sv and w.stored[w.ed_prof]["cpu"]["points"])
+    ed.apply_btns["cpu"].click()
+    exp = ",".join("%dc:%d" % tuple(p) for p in sv and ed.model.stored[ed.model.profile]["cpu"]["points"])
     check(wait_for(lambda: "asusctl fan-curve" in w.out.toPlainText() and not w.acting), "apply result shows asusctl")
     txt = w.out.toPlainText()
     check(("--fan cpu --data " + exp) in txt, "apply sends exact stored cpu curve: " + exp)
-    check("--mod-profile %s" % w.ed_prof in txt and "--enable-fan-curves true" in txt, "apply includes profile and enable command")
+    check("--mod-profile %s" % ed.model.profile in txt and "--enable-fan-curves true" in txt, "apply includes profile and enable command")
     screenshot(w, "5-after-apply.png")
 
     # ---- curves the fan service or a calibration owns are locked, with the reason shown ----
-    profile = w.ed_prof
+    profile = ed.model.profile
     managed = fand_sample(profiles=["performance", "balanced", "quiet"])
-    with patch.object(core, "fan_service", return_value=("Running", managed)):
-        w.ed_prof = "performance"
+    with service_is(w, "Running", managed):
+        ed.model.profile = "performance"
         w.apply_locks()
-        check(not w.apply_btns["cpu"].isEnabled() and not w.apply_all.isEnabled()
-              and w.curve_lock.isVisibleTo(w) and "manages the Performance curve" in w.curve_lock.text()
+        check(not ed.apply_btns["cpu"].isEnabled() and not ed.apply_all.isEnabled()
+              and ed.curve_lock.isVisibleTo(w) and "manages the Performance curve" in ed.curve_lock.text()
               and not w.preset_buttons["max"].isEnabled() and not w.preset_lock.isHidden(),
               "Performance: apply and fan presets locked while the fan service manages it")
         w.out.setPlainText("")
-        w.act_many([("fan-curve", {"profile": "performance", "fan": "cpu", "points": w.send_pts("cpu")}, None)])
+        w.act_many([("fan-curve", {"profile": "performance", "fan": "cpu", "points": ed.model.send_pts("cpu")}, None)])
         check("manages the Performance curve" in w.out.toPlainText() and not w.acting,
               "a locked apply is refused even if requested directly")
-        res = q.run_one("fan-preset", {"preset": "max"}, True)
+        res = commands.plan("fan-preset", {"preset": "max"}, True)
         check(res.get("ok") is False and "manages the Performance curve" in res.get("error", ""),
-              "the shared action code (web panel too) refuses a locked apply")
+              "the shared action code refuses a locked apply too")
         w.set_busy(True)
         w.set_busy(False)
-        check(not w.apply_btns["cpu"].isEnabled(), "finishing another action keeps the lock")
-        w.ed_prof = "balanced"
+        check(not ed.apply_btns["cpu"].isEnabled(), "finishing another action keeps the lock")
+        ed.model.profile = "balanced"
         w.apply_locks()
-        check(w.apply_btns["cpu"].isEnabled() and not w.curve_lock.isVisibleTo(w),
+        check(ed.apply_btns["cpu"].isEnabled() and not ed.curve_lock.isVisibleTo(w),
               "Balanced stays editable while the service is not raising it")
     raising = fand_sample(profiles=["performance", "balanced"], floors=dict(cpu=0, gpu=20, mid=40),
                           sensors=dict(managed["sensors"], profile="balanced"))
-    with patch.object(core, "fan_service", return_value=("Running", raising)):
+    with service_is(w, "Running", raising):
         w.apply_locks()
-        check(not w.apply_btns["cpu"].isEnabled() and "raising the Balanced curve" in w.curve_lock.text(),
+        check(not ed.apply_btns["cpu"].isEnabled() and "raising the Balanced curve" in ed.curve_lock.text(),
               "Balanced is locked while the service raises it")
-    with patch.object(core, "fan_service", return_value=("Running", dict(managed, manual_control=True))):
-        w.ed_prof = "quiet"
+    with service_is(w, "Running", dict(managed, manual_control=True)):
+        ed.model.profile = "quiet"
         w.apply_locks()
-        check(not w.apply_btns["cpu"].isEnabled() and "calibration run owns" in w.curve_lock.text(),
+        check(not ed.apply_btns["cpu"].isEnabled() and "calibration run owns" in ed.curve_lock.text(),
               "every profile is locked while a calibration owns the fans")
-    w.ed_prof = profile
+    ed.model.profile = profile
     w.apply_locks()
-    check(w.apply_btns["cpu"].isEnabled() and w.preset_buttons["max"].isEnabled(), "unlocked again without the service")
+    check(ed.apply_btns["cpu"].isEnabled() and w.preset_buttons["max"].isEnabled(), "unlocked again without the service")
 
     # ---- custom preset save/delete through the shared code path (writes then removes ui/custom-presets.json)
     existed = os.path.exists(core.PRESET_FILE)
-    r1 = q.run_one("save-preset", {"name": "qt test", "curves": {f: w.send_pts(f) for f, _ in q.FAN_LABELS}}, True)
+    r1 = commands.plan("save-preset", {"name": "qt test", "curves": {f: ed.model.send_pts(f) for f, _ in q.FAN_LABELS}}, True)
     check(r1.get("ok") and "qt test" in core.load_custom_presets(), "save-preset works")
-    r2 = q.run_one("delete-preset", {"name": "qt test"}, True)
+    r2 = commands.plan("delete-preset", {"name": "qt test"}, True)
     check(r2.get("ok") and "qt test" not in core.load_custom_presets(), "delete-preset works")
     if not existed and os.path.exists(core.PRESET_FILE) and not core.load_custom_presets():
         os.remove(core.PRESET_FILE)
-    check(q.run_one("fan-preset", {"preset": "nope"}, True).get("ok") is False, "bad preset rejected")
+    check(commands.plan("fan-preset", {"preset": "nope"}, True).get("ok") is False, "bad preset rejected")
+    review_fix_tests(w, q)
     tray_tests(w)
     return finish(w)
+
+
+def review_fix_tests(w, q):
+    """Fixes from the 2026-12 review that need the whole window. Everything the panel would run is a
+    stand-in child or a recorded call; the fan service is a fixture file or a patched reader."""
+    from textwrap import dedent
+    from unittest.mock import Mock
+    auto, cal, ed, up, card = w.auto_tab, w.cal_tab, w.editor, w.updater, w.usb_fix
+    table = [{"min_gpu_w": 0, "floors": [0, 0, 0]}, {"min_gpu_w": 75, "floors": [35, 40, 70]}]
+
+    # ---- the editor follows the saved curve; only the user's edits are "unsaved" ----
+    w.tabs.setCurrentIndex(2)
+    ed.on_reload()
+    status = dict(w.last_status)
+    profile = ed.model.profile
+    saved = json.loads(json.dumps(status["stored_curves"]))
+    raised = [[t, max(p, 153)] for t, p in saved[profile]["mid"]["points"]]
+    saved[profile]["mid"]["points"] = raised
+    ed.set_status(dict(status, stored_curves=saved))
+    check(ed.model.send_pts("mid") == raised and not ed.dirty_lbl["mid"].isVisibleTo(w)
+          and not ed.eddirty.isVisibleTo(w) and ed.spins["mid"][0][1].value() == curve_editor.pct_of(raised[0][1]),
+          "editor: a saved curve rewritten by the fan service is shown, not flagged as an unsaved edit")
+    a, _b = ed.spins["cpu"][2]
+    cpu = ed.model.ed["cpu"]
+    a.setValue(cpu[2][0] + 1 if cpu[2][0] + 1 < cpu[3][0] else cpu[2][0] - 1)
+    mine = ed.model.send_pts("cpu")
+    saved2 = json.loads(json.dumps(saved))
+    saved2[profile]["cpu"]["points"] = [[t, max(p, 204)] for t, p in saved[profile]["cpu"]["points"]]
+    saved2[profile]["gpu"]["points"] = [[t, max(p, 204)] for t, p in saved[profile]["gpu"]["points"]]
+    ed.set_status(dict(status, stored_curves=saved2))
+    check(ed.model.send_pts("cpu") == mine and ed.dirty_lbl["cpu"].isVisibleTo(w)
+          and ed.model.send_pts("gpu") == saved2[profile]["gpu"]["points"] and not ed.dirty_lbl["gpu"].isVisibleTo(w),
+          "editor: the user's own edit stays and is the only fan marked unsaved")
+    ed.set_status(status)
+    ed.on_reload()
+    check(not ed.model.any_dirty(), "editor: reload returns to the saved curves")
+    with patch.object(core, "fan_service_detail") as reads, patch.object(core, "off_released") as mode_reads:
+        point = list(ed.model.ed["gpu"][2])
+        for step in range(10):
+            ed.on_drag("gpu", 2, point[0] + step % 2, point[1])
+            ed.on_spin("gpu", 2, "t", point[0])
+        check(reads.call_count == 0 and mode_reads.call_count == 0,
+              "editor: dragging and typing use the cached service sample (no status reads per event)")
+    ed.on_reload()
+
+    # ---- percent and PWM: what looks valid is accepted ----
+    odd = json.loads(json.dumps(status["stored_curves"]))
+    odd[profile]["cpu"]["points"] = [[40, 20], [58, 50], [62, 68], [66, 100], [70, 131], [72, 204], [80, 204], [88, 255]]
+    ed.set_status(dict(status, stored_curves=odd))
+    check(ed.spins["cpu"][4][1].value() == 51, "editor: saved pwm 131 shows as 51 %")
+    ed.spins["cpu"][5][1].setValue(51)
+    w.out.setPlainText("")
+    with service_is(w, "Stopped", None):
+        ed.apply_btns["cpu"].click()
+        check(wait_for(lambda: "asusctl fan-curve" in w.out.toPlainText() and not w.acting)
+              and "70c:131,72c:131" in w.out.toPlainText() and "must not decrease" not in w.out.toPlainText(),
+              "editor: a neighbour typed as the same 51 % is sent as 131, not refused")
+    ed.set_status(status)
+    ed.on_reload()
+
+    # ---- a malformed custom preset cannot break the editor ----
+    Path(core.PRESET_FILE).write_text(json.dumps({"short": {"cpu": [[40, 20]], "gpu": [], "mid": []},
+                                                  "no mid": {"cpu": raised, "gpu": raised}}))
+    check(core.load_custom_presets() == {}, "presets: entries that are not three valid curves are skipped on load")
+    ed.fill_presets(dict(status, custom_presets={"short": {"cpu": [[40, 20]], "gpu": [], "mid": []}}))
+    ed.psel.setCurrentIndex(ed.psel.findData("c:short"))
+    before = ed.model.send_pts("cpu")
+    ed.on_preset_load()
+    ed.spins["cpu"][7][1].setValue(ed.spins["cpu"][7][1].value())
+    check("not usable" in w.out.toPlainText() and ed.model.send_pts("cpu") == before,
+          "presets: a short entry that reaches the editor anyway is refused, not loaded")
+    ed.fill_presets(status)
+    os.remove(core.PRESET_FILE)
+
+    # ---- Off hands Performance over; stale or unreadable says what is wrong ----
+    off = fand_sample(mode="off", profiles=["performance", "balanced", "quiet"])
+    control = core.FAND_RUN / "control" / "mode"
+    kept = control.read_text()
+    publish(control, "off\n")
+    old_profile = ed.model.profile
+    ed.model.load("performance")
+    with service_is(w, "Running", off):
+        w.apply_locks()
+        check(ed.apply_btns["cpu"].isEnabled() and not ed.curve_lock.isVisibleTo(w) and w.preset_buttons["max"].isEnabled()
+              and any("stays only until" in l.text() for l in ed.warn_labels if not l.isHidden()),
+              "locks: with the service in Off, Performance can be applied, with a note on how long it lasts")
+    with service_is(w, "Running", dict(off, pending_restore=["balanced"])):
+        ed.model.load("balanced")
+        w.apply_locks()
+        check(not ed.apply_btns["cpu"].isEnabled() and "Switch to Balanced once" in ed.curve_lock.text(),
+              "locks: a profile the service still has to hand back is locked, with the way out")
+    ed.model.load("performance")
+    for state, reason, word in (("Stale", "the last sample is 60 s old", "stopped updating"),
+                                ("Unreadable", "status.json has no floors field", "cannot read")):
+        with service_is(w, state, None, reason):
+            w.apply_locks()
+            check(not ed.apply_btns["cpu"].isEnabled() and word in ed.curve_lock.text()
+                  and "Set the fan service to Off" not in ed.curve_lock.text(),
+                  "locks: %s service: Performance locked with advice that is possible" % state.lower())
+            auto.show_service()
+            check(reason in auto.detail.text(), "overview: the %s status says why (%s)" % (state.lower(), reason))
+    publish(control, kept)
+    ed.model.load(old_profile)
+    ed.full_redraw()
+    w.apply_locks()
+
+    # ---- the status poll failing marks the old readings ----
+    w._status_done({"_error": "sysfs went away"})
+    box, title = w.read_boxes["temps"]
+    check("sysfs went away" in w.banner.text() and not box.isEnabled() and "not updating" in box.title()
+          and auto.system == {}, "status: after a failed poll the old readings are greyed and labelled")
+    w._status_done(status)
+    check(box.isEnabled() and box.title() == title and "DRY RUN" in w.banner.text(), "status: a good poll clears it")
+
+    # ---- an unconfirmed mode request goes back to the mode in effect ----
+    live = fand_sample(mode="auto")
+    auto.dry_run = False
+    with service_is(w, "Running", live), patch.object(core, "request_fan_mode"), \
+            patch.object(fan_auto.os, "access", return_value=True):
+        auto.show_service()
+        auto.mode.setCurrentIndex(auto.mode.findData("preset:max"))
+        auto.apply.click()
+        check(auto.pending is not None and auto.mode.currentData() == "preset:max", "mode: request waits for the service")
+        auto.pending = (auto.pending[0], time.monotonic() - 1, auto.pending[2])
+        auto.display("Running", dict(live, t=datetime.now(timezone.utc).isoformat()))
+        check(auto.pending is None and "not confirmed" in auto.feedback.text() and auto.mode.currentData() == "auto",
+              "mode: an unconfirmed request puts the control back to the reported mode")
+    auto.dry_run = True
+
+    # ---- quitting during the wait for Off: no run, the mode goes back, the panel quits ----
+    requests, quits = [], []
+    box = Mock()
+    box.Yes = "yes"
+    box.question.return_value = "yes"
+    cal.dry_run = False
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(service_is(w, "Running", live))
+        stack.enter_context(patch.object(core, "request_fan_mode", side_effect=lambda m, **k: requests.append(m)))
+        stack.enter_context(patch.object(core, "manual_fan_problem", return_value="Set Off first"))
+        stack.enter_context(patch.object(fan_calibration, "QMessageBox", box))
+        begin = stack.enter_context(patch.object(cal, "begin", return_value=True))
+        stack.enter_context(patch.object(w, "shutdown"))
+        stack.enter_context(patch.object(QApplication, "quit", side_effect=lambda: quits.append(1)))
+        cal.preset.setCurrentText(fan_calibration.QUICK_AUTOTUNE)
+        cal.start.click()
+        check(cal.switching and requests == ["off"] and w.busy_reason() and w.mode_hold()
+              and mode_loan.read_loan() == "auto", "quit: a run waits for the service to acknowledge Off")
+        check(w.quit_app() is True and quits and not cal.switching and requests == ["off", "auto"]
+              and not begin.called and not w.loan.held(),
+              "quit: during the wait for Off the run is called off, the mode goes back and the panel quits")
+        pump(700)
+        check(not begin.called and requests == ["off", "auto"], "quit: nothing starts afterwards")
+    w.quitting = False
+    w.loan.forget()
+    cal.preset.setCurrentText("Observe")
+    w.show()
+
+    # ---- Cancel that does not end: Force stop ----
+    stubborn = dedent("""
+        import json, signal, sys, time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        print(json.dumps(dict(kind='step', message='Observe', index=1, total=1)), flush=True)
+        time.sleep(60)
+    """)
+    with patch.object(core, "calibration_args", side_effect=lambda p, s, c, o, m=None: ["-Ic", stubborn, str(o)]), \
+            patch.object(core, "sound_device_busy", return_value=False), \
+            patch.object(fan_calibration, "FORCE_AFTER_S", 0.4):
+        cal.start.click()
+        check(wait_for(lambda: "Step 1 of 1" in cal.message.text(), 5000) and cal.force.isHidden(),
+              "force stop: not offered while a run is going")
+        check(w.quit_app() is False and w.close_after_calibration, "quit: a running calibration is cancelled first")
+        w.quitting = w.close_after_calibration = False
+        check(wait_for(lambda: not cal.force.isHidden(), 5000) and cal.process is not None
+              and "Force stop" in cal.message.text(), "force stop: offered when Cancel has not ended the tool")
+        cal.force.click()
+        check(wait_for(lambda: cal.process is None, 5000) and "Stopped by force" in cal.message.text()
+              and "Choose a fan service mode" in cal.message.text() and cal.force.isHidden(),
+              "force stop: ends the run and says the curves were not restored by it")
+    cal.dry_run = True
+
+    # ---- Write model: Current shows the table just written, not the old status ----
+    old_table = [{"min_gpu_w": 0, "floors": [10, 10, 10]}]
+    with service_is(w, "Running", fand_sample(mode="off", table=old_table)), \
+            patch.object(core, "FAND_ETC", Path(OUT) / "etc-written"):
+        (Path(OUT) / "etc-written").mkdir(exist_ok=True)
+        cal.step_stalls = [False, False]
+        cal.show_proposal(table)
+        check(cal.current_table.rowCount() == 1 and cal.current_table.item(0, 1).text() == "10",
+              "write: before writing, Current is what the service reports")
+        cal.dry_run = False
+        with patch.object(core, "root_owned", return_value=True), \
+                patch.object(core, "model_command", return_value=[sys.executable, "-c", "print('ok')"]):
+            cal.write_model.click()
+            check(w.busy_reason() == "Wait until the fan table has been written." and not up.can_install(),
+                  "write: other password actions and updates wait for it")
+            check(wait_for(lambda: cal.writer is None) and "Written" in cal.review_status.text(), "write: done")
+        cal.dry_run = True
+        # The service's old status file is still fresh here (it is restarting).
+        check(cal.current_table.rowCount() == 2 and cal.current_table.item(1, 3).text() == "70"
+              and "written just now" in cal.current_box.title(),
+              "write: Current shows the written table although the old status is still fresh")
+        (Path(OUT) / "etc-written" / "model.json").write_text(json.dumps(dict(
+            table=table, preset="full", written="2026-12-01T10:00:00+00:00")))
+        auto.update_calibration()
+        check(auto.calibration.text.text() == "Calibrated with a full auto-tune on 1 Dec 2026, but no step ever "
+              "dropped: unproven for daily use." and w.prefs.store.value("all_clean_table", ""),
+              "overview: a table from an all-clean run is called unproven (remembered in the panel's settings)")
+        (Path(OUT) / "etc-written" / "model.json").write_text(json.dumps(dict(
+            table=old_table, preset="full", written="2026-12-02T10:00:00+00:00")))
+        auto.update_calibration()
+        check(auto.calibration.text.text() == "Calibrated with a full auto-tune on 2 Dec 2026.",
+              "overview: another table installed later is not called unproven")
+        w.model_written(table, False)
+        check(not w.prefs.store.value("all_clean_table", ""), "overview: a run that had to raise the fans clears the note")
+        cal.discard_proposal()
+
+    # ---- an update waits for anything it would cut off ----
+    with patch.object(core, "updater_installed", return_value=True):
+        up.tag = "v9.9.9"
+        check(up.can_install(), "update: installable when nothing else runs")
+        cases = ((card, "process", "USB audio fix test"), (card, "action", "USB audio driver change"),
+                 (cal, "writer", "fan table"), (cal, "process", "calibration"), (cal, "switching", "calibration"),
+                 (w, "acting", "panel action"), (w, "usb_busy", "panel action"))
+        for owner, name, word in cases:
+            with patch.object(owner, name, True):
+                up.install()
+                w.settings_tab.refresh()
+                check(not up.can_install() and up.proc is None and "Update postponed" in up.status
+                      and word in up.status and not w.settings_tab.install_btn.isEnabled(),
+                      "update: not installed during a %s (%s)" % (word, name))
+        with patch.object(card, "process", True), patch.object(panel_settings, "QTimer"), \
+                patch.object(w, "quit_app") as quit_app:
+            NoDetach.calls.clear()
+            panel_settings.Updater.restart_panel(up)
+            check(not NoDetach.calls and not quit_app.called and "Restart pending" in up.status,
+                  "update: no second panel is started while this one cannot quit yet")
+        with patch.object(w, "quit_app") as quit_app:
+            panel_settings.Updater.restart_panel(up)
+            check(len(NoDetach.calls) == 1 and quit_app.called, "update: restart once the panel can quit")
+            NoDetach.calls.clear()
+        up.tag = None
+        up.status = ""
+        w.settings_tab.refresh()
+
+    # ---- a run holds the fan mode: the Overview control says so ----
+    with service_is(w, "Running", live), patch.object(card, "process", True), \
+            patch.object(fan_auto.os, "access", return_value=True):
+        auto.dry_run = False
+        auto.show_service()
+        check(not auto.mode.isEnabled() and not auto.apply.isEnabled() and "USB audio fix test holds" in auto.mode.toolTip()
+              and "USB audio fix test holds" in auto.detail.text(), "mode: held during a USB audio fix test")
+        auto.dry_run = True
+    auto.show_service()
+    check(auto.mode.toolTip() == "", "mode: released afterwards")
+    w.tabs.setCurrentIndex(2)
 
 
 def finish(w):

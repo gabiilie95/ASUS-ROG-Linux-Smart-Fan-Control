@@ -132,9 +132,19 @@ class LifecycleTests(unittest.TestCase):
             (self.root / "bin" / name).symlink_to(shim)
         self.env = dict(os.environ, CPU_TEST_ROOT=str(self.root), PATH=str(self.root / "bin") + ":" + os.environ["PATH"], CAP="60")
 
-    def run_script(self, mode="install", **env):
-        return subprocess.run(["bash", str(self.root / "app/setup-cool-performance.sh"), mode],
+    def run_script(self, mode="install", *args, **env):
+        return subprocess.run(["bash", str(self.root / "app/setup-cool-performance.sh"), mode, *args],
                               env=dict(self.env, **env), text=True, capture_output=True)
+
+    def test_cap_as_argument_wins_over_the_environment(self):
+        """The panel passes the cap as an argument: pkexec clears the environment."""
+        result = self.run_script("install", "70")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.power_mode("performance"), 70)       # not the environment's 60
+        self.assertIn("Saved CPU ceiling 70 %", result.stdout)
+        result = self.run_script("install", "70;echo unsafe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.power_mode("performance"), 70)
 
     def power_mode(self, mode, **env):
         subprocess.run([str(self.root / "bin/powerprofilesctl"), "set", mode], env=dict(self.env, **env), check=True)

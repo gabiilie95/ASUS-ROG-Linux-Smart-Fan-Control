@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import rog_update as up
 
+REPO = Path(__file__).resolve().parent.parent
+
 
 def tarball(files, top="ASUS-ROG-Linux-Smart-Fan-Control-0.2.0", extra=()):
     data = io.BytesIO()
@@ -94,6 +96,52 @@ class ArchiveTest(unittest.TestCase):
         top = up.unpack(tarball(files), self.dest)
         with self.assertRaisesRegex(ValueError, "predates the updater"):
             up.check_tree(top, "v0.2.0")
+
+    def test_unpacked_size_is_capped(self):
+        with patch.object(up, "MAX_UNPACKED", 1000):
+            up.unpack(tarball(release_files()), self.dest / "ok")
+            with self.assertRaisesRegex(ValueError, "more than expected"):
+                up.unpack(tarball(dict(release_files(), **{"data/big.bin": "0" * 2000})), self.dest / "big")
+        self.assertFalse((self.dest / "big").exists(), "refused before anything is written")
+        with patch.object(up, "MAX_MEMBERS", 5), self.assertRaisesRegex(ValueError, "more than expected"):
+            up.unpack(tarball(dict(release_files(), **{f"data/{i}": "" for i in range(3)})), self.dest / "many")
+        self.assertGreaterEqual(up.MAX_UNPACKED, 32 << 20)
+
+    def test_every_installed_file_is_checked(self):
+        script = (REPO / "service" / "install.sh").read_text()
+        names = up.installed_files(script)
+        for name in ("service/rog_fand.py", "service/rog_learn.py", "service/rog_sensors.py",
+                     "service/config.example.json", "service/rog-fand.service", "ui/rogcore.py",
+                     "ui/rog-panel-qt.desktop", "tools/fans-mid-max.sh", "tools/loadgen.c",
+                     "root-tests/cpu_cap_profiles.py"):
+            self.assertIn(name, names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual([n for n in names if not (REPO / n).is_file()], [], "install.sh lists a file that is not there")
+        self.assertEqual(up.braces("tools/fans-{a,b}.sh"), ["tools/fans-a.sh", "tools/fans-b.sh"])
+        self.assertIsNone(up.installed_files("echo install\n"), "older releases have no lists")
+        with self.assertRaisesRegex(ValueError, "unexpected file names"):
+            up.installed_files("panel_files=(../etc/passwd)\nservice_files=(a.py)\n")
+        # A release whose install.sh would stop the service and then miss a file is refused.
+        files = dict(release_files(), **{name: "" for name in names if not name.endswith(".py")})
+        files.update({name: "x = 1\n" for name in names if name.endswith(".py")})
+        files["service/install.sh"] = script
+        up.check_tree(up.unpack(tarball(files), self.dest / "whole"), "v0.2.0")
+        del files["service/rog_learn.py"]
+        with self.assertRaisesRegex(ValueError, "v0.2.0 is missing service/rog_learn.py"):
+            up.check_tree(up.unpack(tarball(files), self.dest / "partial"), "v0.2.0")
+
+    def test_install_script_checks_first_and_restarts_on_failure(self):
+        # install.sh cannot run here (root, systemd): check its syntax and the order of its steps.
+        path = REPO / "service" / "install.sh"
+        self.assertEqual(subprocess.run(["/bin/bash", "-n", str(path)], capture_output=True).returncode, 0)
+        script = path.read_text()
+        install = script[script.index("if [[ $1 == install ]]"):script.index("\n        else\n")]
+        steps = [install.index(text) for text in ("check_sources", "restart=1", "systemctl stop rog-fand.service",
+                                                  "copy_atomic", "systemctl enable --now", "restart=\n")]
+        self.assertEqual(steps, sorted(steps), "sources are checked before the stop; restart is armed around the copies")
+        self.assertIn('if [[ -n $restart && $status -ne 0 ]]', script)
+        self.assertIn("systemctl start rog-fand.service", script)
+        self.assertIn('for file in "${service_files[@]}"; do rm -f', script, "undo removes what install copies")
 
     def test_syntax_error_rejected(self):
         files = release_files()

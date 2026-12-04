@@ -9,15 +9,18 @@ from PySide6.QtCore import QProcess, QSaveFile, QIODevice, QTimer, Signal, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QProgressBar,
                                QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+import commands
 import rogcore as core
 from charts import STATUS
 from fan_auto import heading, label
+from mode_loan import ModeLoan, OFF_WAIT_S
+from service_watch import ServiceWatcher
 
 QUICK_AUTOTUNE = "Quick auto-tune (about 40-80 min, loud)"
 AUTOTUNE = "Full auto-tune (about 95-195 min, loud)"
 AUTOTUNES = {QUICK_AUTOTUNE: "quick", AUTOTUNE: "full"}
 MINUTES = {"quick": "40-80", "full": "95-195"}      # tools/autotune.py PRESETS
-OFF_WAIT_S = 20     # how long to wait for the fan service to acknowledge Off before a setup run
+FORCE_AFTER_S = 60  # Cancel asks the tool to restore the curves and exit; after this, offer to kill it
 SAFETY_EXIT = 3     # autotune.py stopped at a safety limit; the reason is in its progress
 STEP_COLUMNS = ["Step", "Samples", "Mean stalls/s", "Peak stalls/s", "GPU power (W)"]
 AUTOTUNE_COLUMNS = STEP_COLUMNS + ["Settled after", "Board °C", "Fans (rpm)", "SSD MB/s", "USB drops", "Verdict"]
@@ -80,28 +83,32 @@ def fill_fan_table(widget, rows):
 class CalibrateTab(QWidget):
     runningChanged = Signal(bool)
     proposalChanged = Signal(bool)     # an auto-tune proposal is waiting for review
+    modelWritten = Signal(object, bool)    # the table just installed, and whether its run was all clean
 
-    def __init__(self, dry_run, action_in_progress):
+    def __init__(self, dry_run, action_in_progress, watch=None, loan=None):
         super().__init__()
         self.dry_run = dry_run
         self.action_in_progress = action_in_progress
+        self.watch = watch or ServiceWatcher(self)
+        self.loan = loan or ModeLoan(self.watch, dry_run, self)    # the window's, shared with the USB test
         self.process = self.workspace = self.output_path = None
         self.writer = None
         self.proposal = self.proposal_path = None
+        self.proposal_all_clean = False
         self.step_stalls = []      # each auto-tune step's verdict in this run: True when it stalled
         self.autotune = False
         self.autotune_kind = "full"
         self.proposal_preset = None
-        self.restore_mode = None       # the fan mode to give back after a setup run switched to Off
-        self.mode_deadline = 0
-        self.mode_timer = QTimer(self)
-        self.mode_timer.setInterval(500)
-        self.mode_timer.timeout.connect(self.wait_for_off)
+        self.switching = False     # waiting for the fan service to acknowledge Off before a run
+        self.force_timer = QTimer(self)
+        self.force_timer.setSingleShot(True)
+        self.force_timer.timeout.connect(self.offer_force)
         self.noise = False
         self.index = self.total = 0
         self.step_duration = self.elapsed = 0
         self.outcome = ""
         self.stderr = ""
+        self.forced = False
         layout = QVBoxLayout(self)
         layout.addWidget(heading("Fan calibration"))
         layout.addWidget(label("Measure thermal response and internal audio stalls under a steady workload "
@@ -152,7 +159,12 @@ class CalibrateTab(QWidget):
         self.cancel.setEnabled(False)
         self.export = QPushButton("Export CSV…")
         self.export.setEnabled(False)
-        for btn, slot in ((self.start, self.start_clicked), (self.cancel, self.stop), (self.export, self.save)):
+        self.force = QPushButton("Force stop")
+        self.force.setToolTip("Ends the run without waiting for its cleanup. Offered when Cancel has not "
+                              "finished after a minute.")
+        self.force.hide()
+        for btn, slot in ((self.start, self.start_clicked), (self.cancel, self.stop), (self.force, self.force_stop),
+                          (self.export, self.save)):
             row.addWidget(btn)
             btn.clicked.connect(slot)
         row.addStretch()
@@ -267,7 +279,7 @@ class CalibrateTab(QWidget):
         switching to Off before a run sets them), else None."""
         if self.dry_run:
             return None
-        state, s = core.fan_service()
+        state, s = self.watch.poll()
         if state == "Running" and s is not None and (s["mode"] != "off" or core.manual_fan_problem() is not None):
             return s
         return None
@@ -279,7 +291,7 @@ class CalibrateTab(QWidget):
         if preset in AUTOTUNES:
             self.start_autotune(AUTOTUNES[preset])
             return
-        if self.process or self.mode_timer.isActive():
+        if self.busy():
             return
         s = None if preset == "Observe" else self.service_sample_to_switch()
         if s is None:
@@ -298,7 +310,7 @@ class CalibrateTab(QWidget):
     def start_autotune(self, kind, setup=False):
         """The Overview's setup buttons (`setup`) and Start session: choose the run, switch the fan
         service to Off if it is not, then start once the service has handed the fans over."""
-        if self.process or self.mode_timer.isActive():
+        if self.busy():
             return
         if setup:
             self.chipset.setChecked(True)       # a setup run is the standard run: chipset load on
@@ -313,36 +325,42 @@ class CalibrateTab(QWidget):
         if self.confirm_autotune(kind, switch_mode=True):
             self.switch_off_then_begin(s)
 
+    def busy(self):
+        """A run is on, or about to start once the fan service has acknowledged Off."""
+        return bool(self.process) or self.switching
+
     def switch_off_then_begin(self, s):
-        previous = s["mode"]
         try:
-            core.request_fan_mode("off")
+            self.loan.borrow(s["mode"])      # written to disk first, so the mode comes back whatever happens
         except (ValueError, OSError) as e:
             self.message.setText("Could not set the fan service to Off: %s" % e)
             return
-        self.restore_mode = previous if previous != "off" else None
-        self.mode_deadline = time.monotonic() + OFF_WAIT_S
+        self.switching = True
         self.message.setText("Setting the fan service to Off for the run…")
-        self.mode_timer.start()
+        self.loan.wait_for_off(self.off_ready, self.off_failed, OFF_WAIT_S)
 
-    def wait_for_off(self):
-        if core.manual_fan_problem() is None:
-            self.mode_timer.stop()
-            if not self.begin(confirmed=True):
-                self.give_back_mode()
-        elif time.monotonic() > self.mode_deadline:
-            self.mode_timer.stop()
-            self.message.setText("The fan service did not switch to Off, so the run was not started.")
+    def off_ready(self):
+        self.switching = False
+        if not self.begin(confirmed=True):
             self.give_back_mode()
 
+    def off_failed(self):
+        self.switching = False
+        self.message.setText("The fan service did not switch to Off, so the run was not started.")
+
+    def cancel_switch(self):
+        """Quitting while waiting for Off: no run, and the mode goes back at once."""
+        if self.switching:
+            self.switching = False
+            self.loan.cancel_wait()
+            self.message.setText("Not started: the panel is closing.")
+
     def give_back_mode(self):
-        mode, self.restore_mode = self.restore_mode, None
-        if mode:
-            try:
-                core.request_fan_mode(mode)
-            except (ValueError, OSError) as e:
-                self.message.setText(self.message.text() + " Set %s again in the Overview (%s)."
-                                     % (core.FAND_MODES.get(mode, mode), e))
+        mode = self.loan.mode
+        problem = self.loan.give_back()
+        if problem:
+            self.message.setText(self.message.text() + " The fan service goes back to %s as soon as it "
+                                 "answers (%s)." % (core.FAND_MODES.get(mode, mode), problem))
 
     def begin(self, confirmed=False):
         """Start the chosen run; True when it started."""
@@ -376,7 +394,7 @@ class CalibrateTab(QWidget):
                     self.message.setText(problem)
                     return False
             if auto:
-                if usb and core.fan_service()[0] != "Running":
+                if usb and self.watch.poll()[0] != "Running":
                     self.message.setText("Auto-tune counts USB drops through the fan service. Start the service first.")
                     return False
                 if not confirmed and not self.confirm_autotune(kind):
@@ -406,6 +424,7 @@ class CalibrateTab(QWidget):
         self.process.finished.connect(self.finished)
         self.process.errorOccurred.connect(self.process_error)
         self.stderr = self.outcome = ""
+        self.forced = False
         self.index = self.total = 0
         self.step_stalls = []
         self.results.setColumnCount(0)
@@ -423,7 +442,10 @@ class CalibrateTab(QWidget):
         self.set_running(True)
         self.message.setText("Building the load generator and starting the counters…" if auto
                              else "Starting the stall counter…")
-        self.process.start(sys.executable, args)
+        # With the panel as parent-death watch: a killed panel must not leave a loud run behind
+        # that nobody can cancel. The tool restores the fan curves on SIGTERM.
+        command = commands.with_parent([sys.executable, *args])
+        self.process.start(command[0], command[1:])
         return True
 
     def set_running(self, running):
@@ -552,6 +574,16 @@ class CalibrateTab(QWidget):
         self.read_errors()
         self.process.deleteLater()
         self.process = None
+        self.force_timer.stop()
+        self.force.hide()
+        if self.forced:
+            # Leaving Off makes the service write its curve again; in Off it leaves the curves alone.
+            self.outcome = (self.outcome + " Stopped by force, so the run did not restore the fan curves itself. "
+                            + ("The fan service writes its curve again at its next sample, when its mode comes back."
+                               if self.loan.mode else
+                               "Choose a fan service mode on the Overview (leaving Off makes it write its curve "
+                               "again), or apply your curves in the Fan curves tab.")).strip()
+            code = 0
         if code == 0 or (code == SAFETY_EXIT and self.autotune and self.outcome):
             text = self.outcome or "Session ended"
         else:
@@ -562,10 +594,24 @@ class CalibrateTab(QWidget):
         self.give_back_mode()
 
     def stop(self):
-        if self.process:
+        if self.process and self.cancel.isEnabled():
             self.cancel.setEnabled(False)
             self.message.setText("Cancelling and finishing cleanup…")
             self.process.terminate()
+            self.force_timer.start(int(FORCE_AFTER_S * 1000))
+
+    def offer_force(self):
+        """Cancel has not ended the tool: without this, quitting would wait for it forever."""
+        if self.process:
+            self.force.show()
+            self.message.setText("Still cleaning up after %d s. Force stop ends the run now, without "
+                                 "waiting for it to restore the fan curves." % FORCE_AFTER_S)
+
+    def force_stop(self):
+        if self.process:
+            self.forced = True
+            self.force.hide()
+            self.process.kill()
 
     # -- auto-tune review ---------------------------------------------------------------------
     def show_proposal(self, table, path=None):
@@ -575,7 +621,8 @@ class CalibrateTab(QWidget):
             self.message.setText("Auto-tune proposed an invalid table: %s" % e)
             return
         self.proposal_preset = self.autotune_kind
-        current, source = core.current_table()
+        self.proposal_all_clean = bool(self.step_stalls) and not any(self.step_stalls)
+        current, source = core.current_table(self.watch.poll()[1])
         self.current_box.setTitle("Current · " + source)
         self.proposed_box.setTitle("Proposed by %s auto-tune" % self.autotune_kind)
         fill_fan_table(self.current_table, current)
@@ -583,7 +630,7 @@ class CalibrateTab(QWidget):
         self.proposal_path = path
         self.review_note.setText(self.review_text())
         self.review_warning.setText(ALL_CLEAN_NOTE)
-        self.review_warning.setVisible(bool(self.step_stalls) and not any(self.step_stalls))
+        self.review_warning.setVisible(self.proposal_all_clean)
         self.review_status.setText("")
         self.write_model.setEnabled(True)
         self.discard.setEnabled(True)
@@ -617,44 +664,36 @@ class CalibrateTab(QWidget):
             self.review_status.setText("The fan service is not installed (service/install.sh), so there is "
                                        "nothing to write the model for.")
             return
-        self.writer = QProcess(self)
-        self.writer.finished.connect(self.written)
-        self.writer.errorOccurred.connect(self.writer_error)
         self.write_model.setEnabled(False)
         self.discard.setEnabled(False)
         self.review_status.setText("Waiting for the password dialog…")
-        self.writer.start(command[0], command[1:])
+        self.writer = commands.run(command, self.written, self, root=True)
 
-    def writer_error(self, error):
-        if self.writer and error == QProcess.FailedToStart:
-            self.written(127, None, self.writer.errorString())
-
-    def written(self, code, _status=None, failure=None):
+    def written(self, result):
         if not self.writer:
             return
-        out = failure or (bytes(self.writer.readAllStandardOutput()) +
-                          bytes(self.writer.readAllStandardError())).decode(errors="replace").strip()
-        self.writer.deleteLater()
         self.writer = None
         self.discard.setEnabled(True)
-        if code == 0:
-            self.proposal = None
+        if result.ok:
+            # Shown from the table just written: the service is restarting, and its old status file
+            # (still fresh for a few seconds) would report the previous table as current.
+            table, self.proposal = self.proposal, None
             self.proposalChanged.emit(False)
+            self.modelWritten.emit(table, self.proposal_all_clean)
             self.review_note.setText(self.review_text(written=True))
             self.review_status.setText("Written to /etc/rog-fand/model.json. The fan service restarted "
                                        "with the new table; check its mode on the Overview.")
-            current, source = core.current_table()
-            self.current_box.setTitle("Current · " + source)
-            fill_fan_table(self.current_table, current)
+            self.current_box.setTitle("Current · written just now")
+            fill_fan_table(self.current_table, table)
             return
         self.write_model.setEnabled(True)
-        if "unrecognized arguments" in out:
+        if "unrecognized arguments" in result.output:
             self.review_status.setText("The installed fan service is older and cannot write models. "
                                        "Update it first (Settings tab), then write again.")
-        elif code in (126, 127) and not out:
+        elif result.dismissed:
             self.review_status.setText("Not written: the password dialog was dismissed.")
         else:
-            self.review_status.setText("Not written: " + (out[-400:] or "exit code %d" % code))
+            self.review_status.setText("Not written: " + result.problem())
 
     # -- export -------------------------------------------------------------------------------
     def save(self):

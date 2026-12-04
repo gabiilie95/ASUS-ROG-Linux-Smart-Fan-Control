@@ -22,6 +22,8 @@
   "max_up_step": 30,
   "hot_board_c": 75,
   "quick_boost_drops": 200,
+  "rate_boost_samples": 3,
+  "rate_boost_window_s": 300,
   "clean_s": 3600,
   "learn_gpu_bands_w": [25,50,110,140],
   "learn_board_bands_c": [55,65,75],

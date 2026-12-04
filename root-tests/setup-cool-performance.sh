@@ -1,10 +1,12 @@
 #!/bin/bash
 # Persist a CPU ceiling in every TuneD/PPD mode, retaining each mode's other policies.
-# sudo CAP=70 bash root-tests/setup-cool-performance.sh [install|undo]
+# sudo bash root-tests/setup-cool-performance.sh install 70     (or: undo)
+# The cap is the second argument (the panel passes it so: pkexec clears the environment);
+# CAP=70 in the environment still works when no argument is given.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run this with sudo." >&2; exit 1; }
-CAP=${CAP:-55}
 MODE=${1:-install}
+CAP=${2:-${CAP:-55}}
 HERE=$(cd -- "$(dirname -- "$0")" && pwd -P)
 PPD=/etc/tuned/ppd.conf
 BACKUP=/etc/tuned/ppd.conf.before-rog-cpu-cap
@@ -85,5 +87,5 @@ undo)
   rm -f "$restore"
   echo "Restored the previous power-profile mappings; selected mode remains $selected."
   ;;
-*) echo "Usage: sudo CAP=55 bash $0 [install|undo]" >&2; exit 1 ;;
+*) echo "Usage: sudo bash $0 [install [CAP]|undo]   (CAP 40-100, default 55 or \$CAP)" >&2; exit 1 ;;
 esac

@@ -13,6 +13,7 @@ No root needed: fan curves are set with asusctl for the Performance profile.
 import argparse
 import contextlib
 import csv
+import ctypes
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -39,6 +40,7 @@ FLAT_TEMPS = (40, 50, 58, 62, 66, 70, 78, 88)
 APLAY = ["aplay", "-q", "-D", "hw:CARD=PCH,DEV=0", "-f", "S16_LE", "-r", "48000", "-c", "2",
          "--period-size=8192", "--buffer-size=32768", "/dev/zero"]
 NORMAL = 48000 / 8192
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 # (label, {fan: percent or None = leave on its saved curve})
 STEPS = [
@@ -82,14 +84,25 @@ def counter_ready():
     st, hp = rd(PCM + "/status", ""), rd(PCM + "/hw_params", "")
     return "RUNNING" in st and "period_size: 8192" in hp
 
+_nvidia = None
+
+
 def gpu():
+    """GPU temperature (C) and power (W), or None for each, through the service's NVML reader: one
+    library handle instead of an nvidia-smi process every two seconds."""
+    global _nvidia
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw",
-                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
-        t, w = [float(x) for x in out.strip().splitlines()[0].split(",")]
-        return t, w
-    except Exception:
+        if _nvidia is None:
+            _nvidia = core.sensor_module().Nvidia()
+        watts, temp = _nvidia.sample(time.monotonic())
+    except (OSError, ImportError, SyntaxError, AttributeError):
         return None, None
+    return temp, watts
+
+
+def die_with_parent():
+    """The silent player gets SIGTERM if this process dies, so the sound device is not left busy."""
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 def read_curves(hc):
     return {f: [(int(rd("%s/pwm%d_auto_point%d_temp" % (hc, i, p))), int(rd("%s/pwm%d_auto_point%d_pwm" % (hc, i, p))))
@@ -259,7 +272,8 @@ def run(a, steps, stop):
                 stack.callback(meter.close)
                 meter.wait_signal(stop)
             if not counter_ready():
-                player = subprocess.Popen(APLAY, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                player = subprocess.Popen(APLAY, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          preexec_fn=die_with_parent)
                 stop.wait(3)
                 if not stop.is_set() and (player.poll() is not None or not counter_ready()):
                     raise ValueError("Could not start the PCH stall counter")
@@ -417,7 +431,9 @@ def main():
     if not 0 <= a.settle_extra <= 600:
         ap.error("extra settling time must be between 0 and 600 seconds")
     stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    # SIGHUP too: closing the terminal (or the session ending) must restore the curves like Ctrl+C,
+    # not leave the fans on the flat curve of the current step.
+    for sig in STOP_SIGNALS:
         signal.signal(sig, lambda *_: stop.set())
     summary = run(a, steps, stop)
     if not a.panel_json:

@@ -1,6 +1,7 @@
 """The panel's Overview tab: fan service control, fan speeds, every readable sensor, a five-minute
 history chart and the fan calibration setup."""
 from collections import deque
+from datetime import datetime
 import json
 import math
 import os
@@ -15,8 +16,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QGridLayout, QGroup
                                QVBoxLayout, QWidget)
 import rogcore as core
 import sensor_scan
-from calibration_card import CalibrationCard, check_items
+from calibration_card import CalibrationCard, check_items, table_key
 from charts import STATUS, SERIES, Sparkline, TimeChart, is_dark, series_color
+from service_watch import ServiceWatcher
 
 FAN_LABELS = ("CPU", "GPU", "Middle")
 # Full speed of each fan with every curve point at 255, measured on the G814JZ on 2026-11-16.
@@ -65,6 +67,28 @@ def heading(text):
     return w
 
 
+WARN_CSS = "background-color:#b42318;color:white;font-weight:bold;border-radius:3px;padding:0 4px;"
+
+
+def lock_note():
+    """A visible reason why some controls are locked (hidden while nothing is)."""
+    l = QLabel("")
+    l.setWordWrap(True)
+    # Qt draws a lone border-left only after "border: 0" gives every edge a style.
+    l.setStyleSheet("border: 0; border-left: 3px solid #388ab9; padding: 4px 8px;")
+    l.hide()
+    return l
+
+
+def note_label(text):
+    l = QLabel(text)
+    l.setWordWrap(True)
+    f = l.font()
+    f.setItalic(True)
+    l.setFont(f)
+    return l
+
+
 def metric(value, unit):
     return "Unavailable" if value is None else f"{value:g} {unit}"
 
@@ -82,7 +106,9 @@ def band_label(low, high, unit):
 def learned_text(s):
     """The "Learned airflow" value: the current situation, what the service has concluded there
     (services since 0.11), what happens next, and up to four other situations with airflow added.
-    Services before 0.9 report one margin per table row instead."""
+    A situation without any streaming hours or drops says so instead of reading as safe, and a
+    level taken over from a cooler situation is named as that. Services before 0.9 report one
+    margin per table row instead."""
     learning = s.get("learning")
     if learning is None:
         margins = sorted(s.get("margins", {}).items(), key=lambda x: float(x[0]))
@@ -92,19 +118,34 @@ def learned_text(s):
         return band_label(*gpu, "W") + " · " + band_label(*board, "°C")
     lines = ["Now: %s  +%s" % (situation(learning["gpu_band"], learning["board_band"]),
                                 "/".join(f"{v:g}" for v in learning["added"]))]
-    if learning.get("estimate") is not None:
-        # "Safe from": the breaking point, in points over the three fans. In brackets the level that
-        # clean hours alone prove at the service's confidence. Then the recent (fading) evidence.
-        proven = learning.get("proven")
-        drops = learning.get("evidence_drops") or 0
-        lines.append("Safe from ~+%g (%.0f%% %s) · %g drop%s in %g h" % (
-            learning["estimate"], 100 * learning.get("confidence", 0.9),
-            "not proven yet" if proven is None else f"+{proven:g}",
-            drops, "" if drops == 1 else "s", learning.get("stream_h") or 0))
     wait = learning.get("next_down_s")
+    inherited = learning.get("inherited") or 0
+    follows = wait is None and inherited > 0 and learning["level"] > 0
+    if learning.get("estimate") is not None:
+        hours = learning.get("stream_h") or 0
+        drops = learning.get("evidence_drops") or 0
+        seen = "%g drop%s in %g h" % (drops, "" if drops == 1 else "s", hours)
+        if follows:
+            # The level comes from a cooler situation of the same GPU band. This situation's own
+            # hours and drops did not set it, so they must not read as its justification.
+            lines.append("+%g taken from a cooler situation · %s" % (
+                learning["level"], "here: " + seen if hours or drops else "no evidence here yet"))
+        elif not hours and not drops:
+            # Never streamed here: a breaking point of 0 is an assumption, not a finding.
+            lines.append("No evidence here yet" if not learning["estimate"] else
+                         "Assumed +%g, untested here" % learning["estimate"])
+        else:
+            # "Safe from": the breaking point, in points over the three fans. In brackets the level
+            # that clean hours alone prove at the service's confidence. Then the recent (fading) evidence.
+            proven = learning.get("proven")
+            lines.append("Safe from ~+%g (%.0f%% %s) · %s" % (
+                learning["estimate"], 100 * learning.get("confidence", 0.9),
+                "not proven yet" if proven is None else f"+{proven:g}", seen))
     if wait is None:
-        lines.append("Follows a cooler situation" if learning.get("inherited") and learning["level"] > 0
-                     else "Nothing added here")
+        if follows and learning.get("estimate") is None:
+            lines.append("Follows a cooler situation")
+        elif not follows:
+            lines.append("Nothing added here")
     else:
         minutes = math.ceil(wait / 60)
         when = f"{minutes} min" if minutes < 120 else f"{minutes / 60:.0f} h"
@@ -234,10 +275,16 @@ class SensorCard(QGroupBox):
 
 
 class AutoTab(QWidget):
-    def __init__(self, dry_run, sys_root="/sys"):
+    def __init__(self, dry_run, sys_root="/sys", watch=None):
         super().__init__()
         self.dry_run = dry_run
         self.sys_root = sys_root
+        self.watch = watch or ServiceWatcher(self)     # the window's, shared with the tray and the locks
+        self.loan = None                  # the window's ModeLoan: a mode picked by hand ends a pending give-back
+        self.mode_hold = lambda: None     # the window's: why a run holds the fan mode now, or None
+        self.unproven_key = None          # calibration_card.table_key() of a written all-clean table
+        self.reason = None
+        self.refreshing = False
         self.preview = None
         self.preview_sample = None
         self.source = None
@@ -393,8 +440,9 @@ class AutoTab(QWidget):
         root.addWidget(self.events)
         root.addStretch()
         self.update_chart()
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.refresh)
+        self.watch.changed.connect(self.on_service)
+        self.timer = QTimer(self)        # sensor scans; the service status arrives from the watcher
+        self.timer.timeout.connect(self.start_scan)
         self.timer.start(2000)
         self.refresh()
 
@@ -431,11 +479,25 @@ class AutoTab(QWidget):
 
     # -- polling --------------------------------------------------------------------------------
     def refresh(self):
-        state, s = core.fan_service()
-        if self.preview:
-            state, s = "Dry run", self.preview_sample
-        self.display(state, s)
+        """Read the service status now, show it and start a sensor scan."""
+        self.refreshing = True
+        try:
+            self.watch.poll()
+        finally:
+            self.refreshing = False
+        self.show_service()
         self.start_scan()
+
+    def on_service(self, *_):
+        # Hidden in the tray the tab is not redrawn; showing the window refreshes it.
+        if self.timer.isActive() and not self.refreshing:
+            self.show_service()
+
+    def show_service(self):
+        if self.preview:
+            self.display("Dry run", self.preview_sample)
+        else:
+            self.display(self.watch.state, self.watch.sample, self.watch.reason)
 
     def start_scan(self):
         if not self.scanning:
@@ -470,25 +532,31 @@ class AutoTab(QWidget):
                 r("heat_w", "Power", "Heat input · smoothed", s.get("heat_w"), "W", "rog-fand")]
 
     # -- rendering ------------------------------------------------------------------------------
-    def display(self, state, s):
+    def display(self, state, s, reason=None):
         if self.source != state:
             self.service_log.clear()
             self.source = state
             self.confirmed = None
             self.feedback.clear()
         self.state = state
+        self.reason = reason
         self.last_sample = s
         self.state_label.setText("rog-fand  ·  " + state)
         self.preview_btn.setText("End preview" if self.preview else "Preview live sensors")
         self.preview_btn.setVisible(bool(self.preview) or state != "Running")
-        can_control = (state == "Running" and not self.dry_run and not self.calibrating and not (s or {}).get("manual_control")
-                       and os.access(core.FAND_RUN / "control", os.W_OK))
+        hold = self.mode_hold()      # a calibration or the USB test set Off and gives the mode back itself
+        can_control = (state == "Running" and not self.dry_run and not self.calibrating and not hold
+                       and not (s or {}).get("manual_control") and os.access(core.FAND_RUN / "control", os.W_OK))
         self.mode.setEnabled(can_control)
         self.apply.setEnabled(can_control)
+        for w in (self.mode, self.apply):
+            w.setToolTip(hold or "")
+        why = f" ({reason})" if reason else ""
         info = {"Not installed": "Install the root service with sudo service/install.sh install, or preview live sensors.",
                 "Stopped": "The unit is installed and has no current status. Check service/install.sh status.",
-                "Stale": "Service updates have stopped. Waiting for a fresh sample.",
-                "Unreadable": "Cannot read service status. Check the rog-fand journal.",
+                "Stale": f"Service updates have stopped{why}. Waiting for a fresh sample.",
+                "Unreadable": f"Cannot read service status{why}. If the service and the panel are different "
+                              "versions, update the older one; otherwise check the rog-fand journal.",
                 "Dry run": "Read-only sensor preview. Floors show what the controller would request."}
         detail = info.get(state, "")
         if s:
@@ -503,7 +571,9 @@ class AutoTab(QWidget):
                     detail += "  ·  Calibration owns the fans"
                 elif not s.get("applied"):
                     detail += "  ·  No override applied"
-                if not can_control and not self.calibrating and not self.dry_run and not s.get("manual_control"):
+                if hold:
+                    detail += "  ·  " + hold
+                elif not can_control and not self.calibrating and not self.dry_run and not s.get("manual_control"):
                     detail += ("  ·  Update the installed service for panel mode control"
                                if not (core.FAND_RUN / "control").is_dir() else
                                "  ·  Mode control requires the configured desktop user")
@@ -513,9 +583,10 @@ class AutoTab(QWidget):
                 detail += "\nThe service rejected the mode file and kept the previous mode."
             if self.confirmed != s["mode"]:
                 self.feedback.clear()
-                self.mode.setCurrentIndex(self.mode.findData(s["mode"]))
+                if not self.pending:         # while a request waits, the control keeps what was asked for
+                    self.mode.setCurrentIndex(self.mode.findData(s["mode"]))
                 self.confirmed = s["mode"]
-            self.log_service(core.validate_fand_sample(s), s)
+            self.log_service(datetime.fromisoformat(s["t"]).timestamp(), s)     # validated by the reader
         if self.pending:
             wanted, deadline, previous_sample = self.pending
             if (state == "Running" and s and s["t"] != previous_sample and s["mode"] == wanted
@@ -525,6 +596,10 @@ class AutoTab(QWidget):
             elif time.monotonic() >= deadline or state != "Running":
                 self.feedback.setText("Mode request was not confirmed.")
                 self.pending = None
+                # The control must show the mode in effect, not the one that was only asked for.
+                reported = s["mode"] if s else self.confirmed
+                if reported is not None:
+                    self.mode.setCurrentIndex(self.mode.findData(reported))
         self.sample_time = s["t"] if s else None
         self.feedback.setVisible(bool(self.feedback.text()) or self.pending is not None)
         self.detail.setText(detail)
@@ -664,8 +739,10 @@ class AutoTab(QWidget):
                            core.usb_audio_card(), core.AUTOTUNE_USB)
 
     def update_calibration(self):
-        self.calibration.show_state(core.calibration_state(), self.calibration_checks(), self.calibrating,
-                                    self.proposal, self.dry_run)
+        calibration = core.calibration_state()
+        unproven = bool(self.unproven_key) and table_key((calibration or {}).get("table")) == self.unproven_key
+        self.calibration.show_state(calibration, self.calibration_checks(), self.calibrating,
+                                    self.proposal, self.dry_run, unproven)
 
     def set_proposal(self, ready):
         self.proposal = bool(ready)
@@ -673,7 +750,7 @@ class AutoTab(QWidget):
 
     # -- control --------------------------------------------------------------------------------
     def change_mode(self):
-        if self.dry_run or self.calibrating or self.preview:
+        if self.dry_run or self.calibrating or self.preview or self.mode_hold():
             return
         self.feedback.show()
         wanted = self.mode.currentData()
@@ -682,6 +759,8 @@ class AutoTab(QWidget):
         except (ValueError, OSError) as e:
             self.feedback.setText(str(e))
             return
+        if self.loan:
+            self.loan.user_request()
         self.pending = wanted, time.monotonic()+10, self.sample_time
         self.feedback.setText("Waiting for service confirmation…")
 
