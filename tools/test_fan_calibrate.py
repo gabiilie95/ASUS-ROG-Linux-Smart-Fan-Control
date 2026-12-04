@@ -284,5 +284,50 @@ class CpuPowerTest(unittest.TestCase):
                 self.assertEqual(cal.cpu_power(), (None, None))
 
 
+class ReviewFixesTest(unittest.TestCase):
+    def test_closing_the_terminal_stops_like_ctrl_c(self):
+        # Review 2026-12: SIGHUP killed the script outright and left the step's flat curves on.
+        seen = {}
+        def fake_run(args, steps, stop):
+            for sig, handler in seen.items():
+                self.assertFalse(stop.is_set())
+                handler(sig, None)
+                self.assertTrue(stop.is_set(), sig)
+                stop.clear()
+            return []
+        with patch.object(cal.signal, "signal", side_effect=seen.__setitem__), \
+                patch.object(cal, "run", side_effect=fake_run) as run, \
+                patch.object(cal.sys, "argv", ["fan-calibrate.py", "--panel-json", "--observe", "2"]):
+            cal.main()
+        run.assert_called_once()
+        self.assertEqual(set(seen), {cal.signal.SIGTERM, cal.signal.SIGINT, cal.signal.SIGHUP})
+
+    def test_silent_player_dies_with_the_script(self):
+        args = argparse.Namespace(out="unused", step=2, observe=2, dry_run=False, panel_json=True)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(cal.core, "HDA_LABEL", "snd_hda_intel:card7"), \
+                patch.object(cal, "rd", return_value=""), \
+                patch.object(cal, "counter_ready", return_value=False), \
+                patch.object(cal.subprocess, "Popen") as popen:
+            args.out = str(Path(tmp) / "out.csv")
+            stop = threading.Event()
+            stop.set()
+            cal.run(args, [("Observe current curve", {})], stop)
+        self.assertEqual(popen.call_args.args[0], cal.APLAY)
+        self.assertIs(popen.call_args.kwargs["preexec_fn"], cal.die_with_parent)
+
+    def test_gpu_reads_through_the_service_sensor_module(self):
+        class Reader:
+            def sample(self, now):
+                return 141.5, 72
+        with patch.object(cal, "_nvidia", Reader()), patch.object(cal.subprocess, "run") as run:
+            self.assertEqual(cal.gpu(), (72, 141.5), "temperature first, as before")
+        run.assert_not_called()
+        with patch.object(cal, "_nvidia", None), \
+                patch.object(cal.core, "sensor_module", side_effect=OSError("no module")):
+            self.assertEqual(cal.gpu(), (None, None))
+        self.assertTrue(hasattr(cal.core.sensor_module(), "Nvidia"))
+
+
 if __name__ == "__main__":
     unittest.main()

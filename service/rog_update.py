@@ -33,9 +33,13 @@ WORK = Path("/var/lib/rog-fand/update")
 AGENT = "rog-fand-updater"          # a generic client name; nothing about the user
 MAX_JSON = 2 << 20
 MAX_TARBALL = 64 << 20
+MAX_UNPACKED = 64 << 20             # a release is about 2 MB unpacked
+MAX_MEMBERS = 5000
 TAG_RE = re.compile(r"v(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
 VERSION_RE = re.compile(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})(-dev)?")
 REQUIRED = ("VERSION", "service/install.sh", "service/rog_fand.py", "service/rog_update.py", "ui/rog-panel-qt.py")
+# The lists of installed files in a release's own service/install.sh (see installed_files).
+FILE_LIST_RE = re.compile(r"^(panel_files|service_files)=\(([^()]*)\)", re.M)
 
 
 def version_key(text):
@@ -103,11 +107,41 @@ def unpack(data, dest):
     """Extract with the 'data' filter (no absolute paths, links out of the tree, devices or
     set-id bits) and return the archive's single top folder."""
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        # The download is capped, what it unpacks to is not: stop before a small archive fills
+        # the disk the service keeps its state on.
+        size = 0
+        for count, member in enumerate(tar, 1):
+            size += member.size
+            if size > MAX_UNPACKED or count > MAX_MEMBERS:
+                raise ValueError("archive unpacks to more than expected")
         tar.extractall(dest, filter="data")
     tops = list(dest.iterdir())
     if len(tops) != 1 or not tops[0].is_dir() or tops[0].is_symlink():
         raise ValueError("unexpected archive layout")
     return tops[0]
+
+
+def braces(word):
+    """Bash brace expansion of one word: 'ui/{a,b}.py' -> ['ui/a.py', 'ui/b.py']."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    if not m:
+        return [word]
+    return [name for part in m[1].split(",") for name in braces(word[:m.start()] + part + word[m.end():])]
+
+
+def installed_files(script):
+    """Every file a release's install.sh copies, read from its panel_files and service_files lists
+    (the script is not run). None when it has no such lists: releases before 0.11, which are
+    checked for REQUIRED only. The list comes from the release, not from this updater, so a later
+    release can add or retire files without the installed updater refusing it."""
+    lists = dict(FILE_LIST_RE.findall(script))
+    if len(lists) != 2:
+        return None
+    names = [name for word in lists["panel_files"].split() for name in braces(word)]
+    names += ["service/" + name for word in lists["service_files"].split() for name in braces(word)]
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*", name) for name in names):
+        raise ValueError("unexpected file names in install.sh")
+    return names + ["service/rog-fand.service", "ui/rog-panel-qt.desktop"]
 
 
 def check_tree(top, tag):
@@ -116,6 +150,11 @@ def check_tree(top, tag):
         if path.is_symlink() or not path.is_file():
             if name == "VERSION":
                 raise ValueError(f"{tag} has no VERSION file; it predates the updater")
+            raise ValueError(f"{tag} is missing {name}")
+    # install.sh stops the service before it copies: a file it would miss must be found here.
+    for name in installed_files((top / "service" / "install.sh").read_text(errors="replace")) or ():
+        path = top / name
+        if path.is_symlink() or not path.is_file():
             raise ValueError(f"{tag} is missing {name}")
     text = (top / "VERSION").read_text().strip()
     if text != tag[1:]:

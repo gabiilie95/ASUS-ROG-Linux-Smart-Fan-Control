@@ -158,6 +158,19 @@ class FormatAndHistoryTest(unittest.TestCase):
         self.assertEqual(h.latest("sen3"), 65.0)
         self.assertEqual(h.series("nope"), [])
 
+    def test_a_vanished_sensor_is_no_longer_shown_as_current(self):
+        h = ss.SensorHistory(window=300)
+        board = ss.reading("sen3", "Board", "Board · SEN3", 60.0, "°C", "zone")
+        dock = ss.reading("dock", "Other", "Dock", 41.0, "°C", "hwmon")
+        h.add(0, [board, dock])
+        self.assertEqual(set(h.info), {"sen3", "dock"})
+        h.add(2, [dict(board, value=61.0)])          # the dock was unplugged
+        self.assertEqual(set(h.info), {"sen3"}, "its last value must not stay on screen as if it were live")
+        self.assertEqual(h.series("dock"), [(0, 41.0)], "its history stays until it ages out")
+        self.assertEqual((h.low["dock"], h.high["dock"]), (41.0, 41.0))
+        h.add(4, [dict(board, value=62.0), dict(dock, value=43.0)])
+        self.assertEqual(h.info["dock"]["value"], 43.0, "and it comes back when it is found again")
+
 
 if __name__ == "__main__":
     unittest.main()

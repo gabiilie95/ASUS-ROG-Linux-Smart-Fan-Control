@@ -82,6 +82,7 @@ BURST = ("0.5", "2000")     # loadgen duty and period (ms) at light levels
 IO_MBPS = 400               # SSD reads per level unless the level or --io-mbps says otherwise
 IO_MAX_SSD_C = 75           # ioload pauses its reads while an SSD is this hot
 IO_NO_TARGET = 4            # ioload's exit code when it finds no SSD filesystem to read from
+IO_DELIVERED = 0.5          # a judged window with less than this share of its SSD target lacked the load
 # Fan floors (cpu, gpu, middle %), written loud to quiet; a level climbs it from the quiet end.
 # Weighted by the noise cost (middle fan twice), each rung is quieter than the one before. Earlier
 # calibration: 80/80/80 clean at 150 W GPU, 70/70/70 marginal; middle 70 clean at 63-84 W.
@@ -252,6 +253,12 @@ def judge(window, threshold=STALL_LIMIT):
                 noise_db=noise_meter.summarize([r.get("noise_db") for r in window]))
 
 
+def load_delivered(target_mbps, measured_mbps):
+    """False when SSD reads were asked for and less than IO_DELIVERED of them was measured. No
+    measurement (an older sensor module) is not held against the step."""
+    return not (target_mbps and measured_mbps is not None and measured_mbps < IO_DELIVERED * target_mbps)
+
+
 def stall_certain(window, expected, threshold=STALL_LIMIT):
     """True once the judged window must end stalled, whatever its remaining samples show."""
     return (any(r["usb_drops"] for r in window)
@@ -266,9 +273,11 @@ def mean(values):
 def build_table(results):
     """Rows in service/config.example.json's format, one per level, coolest first.
 
-    A level's floors cover GPU power from the power of the next cooler level up to its own, so every
-    row was verified at or above the power it is used for (up to the hottest level's). Floors never
-    fall as power rises, and a row identical to the one below it is merged into it."""
+    A level's floors cover GPU power from just above the power measured at the next cooler level
+    to just above its own: the next row starts at the next multiple of 5 W above the measurement.
+    Rounding down instead (idle measured at 18.3 W, next row from 15 W) left the idle result
+    unused, with real idle running the next level's floors. Floors never fall as power rises, and
+    a row identical to the one below it is merged into it."""
     table = []
     start = 0
     below = (0, 0, 0)
@@ -277,7 +286,7 @@ def build_table(results):
         if not table or floors != table[-1]["floors"]:
             table.append({"min_gpu_w": start, "floors": floors})
         below = floors
-        start = max(start + 5, int(r["gpu_w"] // 5 * 5))
+        start = max(start + 5, int(r["gpu_w"] // 5 * 5) + 5)
     return table
 
 
@@ -457,9 +466,15 @@ class Tuner:
         # Chipset traffic while judged: what the SSDs really delivered, not the target.
         disk = mean(r.get("disk_read_mbps") for r in window)
         verdict["disk_read_mbps"] = disk if disk is None else round(disk, 1)
+        # A step judged without the SSD reads it asked for (the reader paused for a hot SSD, or
+        # could not keep up) says little about the chipset: clean then is not a clean result.
+        verdict["io_target_mbps"] = level.io_mbps
+        verdict["load_delivered"] = delivered = load_delivered(level.io_mbps, disk)
         self.steps.append(verdict)
+        outcome = "stalls" if verdict["stalled"] else "clean" if delivered else (
+            "clean, but SSD load not delivered (%.0f of %g MB/s)" % (disk, level.io_mbps))
         self.report("result", "%s · %s · mean %s · peak %s stalls/s · %s USB drops · settled %s%s%s" % (
-            verdict["name"], "stalls" if verdict["stalled"] else "clean",
+            verdict["name"], outcome,
             fmt(verdict["mean"]), fmt(verdict["peak"]), verdict["usb_drops"],
             "in %.0f s" % verdict["settle_s"] if is_settled else "not reached by %.0f s" % verdict["settle_s"],
             "" if verdict["noise_db"] is None else " · noise %.1f dB(A)" % verdict["noise_db"],
@@ -518,6 +533,9 @@ class Tuner:
                              for s, f, st, db, kept in tried],
                       noise=round(noise_cost(chosen, self.weights), 4), noise_db=chosen_db,
                       rung=clean, clean=clean is not None, steps=self.level_steps)
+        # The steps the result rests on: the clean ladder step and the mixes that stayed clean.
+        result["load_delivered"] = all(s["load_delivered"] for s in self.steps
+                                       if s["level"] == self.level_index and not s["stalled"])
         self.results.append(result)
         if clean is None:
             text = "not clean even at the loudest combination tried; table uses 100/100/100 %"
@@ -527,6 +545,8 @@ class Tuner:
             text = "quietest clean fans %d/%d/%d %%" % floors
         if chosen_db is not None:
             text += ", %.1f dB(A)" % chosen_db
+        if not result["load_delivered"]:
+            text += "; judged without the full SSD load (%g MB/s asked), so it may be too quiet" % level.io_mbps
         self.report("level-result", "%s: %s" % (self.level_label(level), text), **result)
         return result
 
@@ -593,6 +613,7 @@ class Hardware:
         self.ssd_off = False        # it found nowhere to read from: do not start it again
         self.irq = None
         self.status_t = None
+        self.usb_totals = {}        # per device: counted skips in the service's running totals
         self.drops = 0
         self.cpu_w = None
         self.quiet = 0
@@ -778,13 +799,27 @@ class Hardware:
             return
         if s["usb"].get("error"):
             raise RuntimeError("USB monitoring is unavailable: %s" % s["usb"]["error"])
-        self.status_t = s["t"]
+        first, self.status_t = self.status_t is None, s["t"]
         devices = s["usb"]["devices"]
         self.quiet = 0 if any(d.get("packets") for d in devices) else self.quiet + 1
         if self.quiet >= 5:
             raise RuntimeError("No USB audio traffic: is the %s connected?" % self.usb_name)
         # Skips in a stream's first second are start-up artefacts, as in the service's feedback.
-        self.drops += sum(max(0, d.get("skipped", 0) - d.get("warmup_skipped", 0)) for d in devices)
+        totals = s["usb"].get("totals")
+        if not isinstance(totals, list):        # a service before 0.11: one interval per status
+            self.drops += sum(max(0, d.get("skipped", 0) - d.get("warmup_skipped", 0)) for d in devices)
+            return
+        # The service's running counts per device: a status sample this loop missed (it blocks
+        # for seconds in places) no longer takes its drops with it.
+        for d in totals:
+            key = d.get("bus"), d.get("dev")
+            count = max(0, d.get("skipped", 0) - d.get("warmup_skipped", 0))
+            before = self.usb_totals.get(key)
+            self.usb_totals[key] = count
+            if first:
+                continue                        # what happened before this run is not its drops
+            # A count that went backwards is a restarted service (or a reused device number).
+            self.drops += count - before if before is not None and count >= before else count
 
     def sample(self):
         rate = None
@@ -922,8 +957,12 @@ def run(a, levels, ladder, stop):
                             light_soak_min_s=tuner.light_soak_min_s, light_soak_s=tuner.light_soak_s,
                             settle_slope=SETTLE_SLOPE, stall_limit=STALL_LIMIT, log=out.name)
             atomic_json(model_out, proposal)
-            report("proposal", "Proposed table saved to %s" % model_out, table=table, levels=tuner.results,
-                   path=str(model_out), log=str(out))
+            short = [str(r["level"]) for r in tuner.results if not r["load_delivered"]]
+            report("proposal", "Proposed table saved to %s%s" % (model_out, "" if not short else (
+                ". Level%s %s judged without the full SSD load: that part of the table may be too quiet"
+                % ("" if len(short) == 1 else "s", ", ".join(short)))),
+                table=table, levels=tuner.results, path=str(model_out), log=str(out),
+                load_not_delivered=[int(n) for n in short])
         message = ("Cancelled." if outcome["cancelled"] else
                    "Stopped for safety: %s." % outcome["safety"] if outcome["safety"] else "Completed.")
         report("done", message, log=str(out), **outcome)
@@ -1079,7 +1118,8 @@ def main(argv=None):
         for r in tuner.results:
             print("  GPU %5.1f W (target %g), CPU %d threads, SSD %g MB/s: %s" % (
                 r["gpu_w"], r["target_gpu_w"], r["cpu_threads"], r["io_mbps"],
-                "%d/%d/%d %%" % tuple(r["floors"]) if r["clean"] else "never clean, 100/100/100 %"))
+                "%d/%d/%d %%" % tuple(r["floors"]) if r["clean"] else "never clean, 100/100/100 %")
+                + ("" if r["load_delivered"] else "  (SSD load not delivered)"))
         if table:
             print("\nProposed table (service/config.example.json format):")
             print(json.dumps({"table": table}, indent=1))

@@ -11,6 +11,7 @@ import time
 from PySide6.QtCore import QObject, QProcess, QSettings, QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QGroupBox, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
+import commands
 import rogcore as core
 from fan_auto import heading, label
 
@@ -133,7 +134,7 @@ class Updater(QObject):
         self.win, self.prefs = win, prefs
         self.tag = self.latest = self.last_check = self.error = self.proc = None
         self.status = ""
-        self.checking = self.manual = False
+        self.checking = self.manual = self.restart_waiting = False
         try:
             self.installed = core.load_updater().installed_version()
         except Exception:
@@ -148,11 +149,13 @@ class Updater(QObject):
         self.timer.timeout.connect(self.check)
         self.timer.start()
 
-    def calibrating(self):
-        return self.win.auto_tab.calibrating or bool(self.win.cal_tab.process)
+    def blocked(self):
+        """Why an update must wait: installing stops the fan service and restarts the panel, which
+        would cut off a calibration, a USB audio test or any other action that is under way."""
+        return self.win.busy_reason()
 
     def can_install(self):
-        return bool(self.tag) and self.proc is None and core.updater_installed() and not self.calibrating()
+        return bool(self.tag) and self.proc is None and core.updater_installed() and not self.blocked()
 
     def say(self, title, text):
         self.status = f"{title}: {text}"
@@ -197,35 +200,39 @@ class Updater(QObject):
         tag = self.tag
         if not tag or self.proc is not None or not core.updater_installed():
             return
-        if self.calibrating():
-            self.say("Update postponed", "Finish or cancel the calibration first.")
+        reason = self.blocked()
+        if reason:
+            self.say("Update postponed", reason)
             return
-        p = self.proc = QProcess(self)
-        p.setProcessChannelMode(QProcess.MergedChannels)
-        p.finished.connect(lambda code, _status: self._done(tag, code))
-        p.errorOccurred.connect(lambda error: self._done(tag, None) if error == QProcess.FailedToStart else None)
-        command = core.update_command(tag)
-        p.start(command[0], command[1:])
+        self.proc = commands.run(core.update_command(tag), lambda result: self._done(tag, result), self, root=True)
         self.say("Installing " + tag, "A password dialog will appear.")
 
-    def _done(self, tag, code):
-        p, self.proc = self.proc, None
-        if p is None:
+    def _done(self, tag, result):
+        if self.proc is None:
             return
-        output = bytes(p.readAll()).decode(errors="replace").strip()
-        p.deleteLater()
-        if code == 0:
+        self.proc = None
+        if result.ok:
             self.tag = None
             self.installed = tag[1:]
             self.say("Updated to " + tag, "The panel restarts to load the new version.")
             QTimer.singleShot(1500, self.restart_panel)
-        elif code in (126, 127):
+        elif result.dismissed:
             self.say("Update not installed", "The password dialog was cancelled.")
         else:
-            self.say("Update failed", output.splitlines()[-1] if output else "pkexec could not start")
+            self.say("Update failed", result.output.splitlines()[-1] if result.output else
+                     "pkexec could not start" if not result.started else "exit code %s" % result.code)
 
     def restart_panel(self):
-        """Start this panel again once this process has gone, then quit."""
+        """Start this panel again once this process has gone, then quit. The new panel is started
+        only when this one quits now: a run that must finish first would otherwise leave two
+        panels, or (the new one finding this one still alive and leaving) none."""
+        if self.win.busy_reason() or not self.win.can_quit_now():
+            if not self.restart_waiting:        # said once, then checked quietly
+                self.restart_waiting = True
+                self.say("Restart pending", "The update is installed. The panel restarts when the running task "
+                         "has finished.")
+            QTimer.singleShot(3000, self.restart_panel)
+            return
         args = [str(PANEL)] + (["--dry-run"] if self.win.dry_run else []) + ([] if self.win.isVisible() else ["--tray"])
         started, _pid = QProcess.startDetached("/bin/sh", ["-c", 'sleep 2; exec "$0" -IB "$@"', sys.executable, *args])
         if started:
@@ -335,6 +342,6 @@ class SettingsTab(QWidget):
         status = up.status
         if up.tag and not core.updater_installed():
             status = f"{up.tag} is available. Install the service (sudo service/install.sh install) to update here."
-        elif up.tag and up.calibrating():
-            status = "Finish or cancel the calibration to install the update."
+        elif up.tag and up.proc is None and up.blocked():
+            status = "The update can be installed afterwards. " + up.blocked()
         self.update_status.setText(status)

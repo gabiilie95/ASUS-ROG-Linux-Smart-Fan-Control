@@ -8,14 +8,13 @@ from datetime import datetime
 import os
 import time
 
-from PySide6.QtCore import QObject, QProcess, QTimer
+from PySide6.QtCore import QObject, QProcess
 from PySide6.QtGui import QActionGroup, QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 import rogcore as core
 
 FALLBACK_ICON = "preferences-system"
-POLL_MS = 2000
 BOOST_SHOW_S = 150     # a boost holds 30 s, then steps down (5 points per 20 s while hot)
 NOTIFY_GAP_S = 300     # each kind of notification at most once per 5 minutes
 OWN_REQUEST_S = 30     # a mode change this soon after the panel asked for it is the panel's own
@@ -226,11 +225,8 @@ class FanTray(QObject):
         self.prefs.changed.connect(self.pref_changed)
         self.updater.changed.connect(self.updater_changed)
         self.updater.message.connect(self.notify)
-        self.timer = QTimer(self)
-        self.timer.setInterval(POLL_MS)
-        self.timer.timeout.connect(self.poll)
-        self.timer.start()
-        self.poll()
+        self.win.watch.changed.connect(self.on_service)     # the window's one status reader
+        self.on_service(self.win.watch.state, self.win.watch.sample)
         self.tray.show()
 
     def icon(self, colour):
@@ -247,10 +243,14 @@ class FanTray(QObject):
 
     def can_control(self):
         return (self.state == "Running" and not self.win.dry_run and not self.win.auto_tab.calibrating
+                and not self.win.mode_hold()
                 and not (self.sample or {}).get("manual_control") and os.access(core.FAND_RUN / "control", os.W_OK))
 
     def poll(self):
-        state, s = core.fan_service()
+        """Read the service status now; it arrives through on_service like every 2 s poll."""
+        self.win.watch.poll()
+
+    def on_service(self, state, s, _reason=None):
         wall, mono = time.time(), time.monotonic()
         due = self.model.observe(state, s, wall, mono, core.last_mode_request)
         self.state, self.sample = state, s
@@ -277,8 +277,8 @@ class FanTray(QObject):
             drops = usb_drops(s)
             lines.append("USB audio: " + (usb.get("error") or (f"{drops:g} drops/s" if usb.get("audio_active")
                                                               else "idle")))
-        if self.win.monitor_running():
-            rate = self.win.mon_samples[-1][0] if self.win.mon_samples else None
+        if self.win.monitor.running():
+            rate = self.win.monitor.last_rate()
             lines.append("Stall monitor running" + ("" if rate is None else f": {rate:.2f} stalls/s")
                          + " (internal speakers in use)")
         if self.updater.tag:
@@ -296,11 +296,12 @@ class FanTray(QObject):
         for key, act in self.mode_acts.items():
             act.setChecked(key == mode)
         self.mode_menu.setEnabled(self.can_control())
+        self.mode_menu.setToolTip(self.win.mode_hold() or "")
         other = self.other_profile()
         self.profile_act.setVisible(other)
         self.profile_act.setEnabled(other and self.profile_proc is None)
         self.profile_act.setText("Switching to Performance…" if self.profile_proc else "Switch to Performance profile")
-        self.monitor_act.setText("Stop stall monitor" if self.win.monitor_running() else "Start stall monitor")
+        self.monitor_act.setText("Stop stall monitor" if self.win.monitor.running() else "Start stall monitor")
         up = self.updater
         self.install_act.setVisible(bool(up.tag))
         if up.tag:
@@ -349,6 +350,7 @@ class FanTray(QObject):
         if self.can_control():
             try:
                 core.request_fan_mode(key)
+                self.win.loan.user_request()
             except (ValueError, OSError) as e:
                 self.notify("Fan mode not changed", str(e))
         self.update_menu()
@@ -381,17 +383,18 @@ class FanTray(QObject):
         self.update_menu()
 
     def toggle_monitor(self):
-        if self.win.monitor_running():
-            self.win.monitor_stop("Stopped.")
+        monitor = self.win.monitor
+        if monitor.running():
+            monitor.stop("Stopped.")
         else:
-            self.win.monitor_start()
-            if not self.win.monitor_running():
-                self.notify("Stall monitor not started", self.win.mon_msg.text())
+            monitor.start()
+            if not monitor.running():
+                self.notify("Stall monitor not started", monitor.status())
         self.update_menu()
 
     def hidden_notice(self):
         """Tell the user the panel went to the tray: once, or every time the stall monitor runs."""
-        if self.win.monitor_running():
+        if self.win.monitor.running():
             self.notify("Still running in the tray",
                         "The stall monitor keeps the internal speakers in use. Stop it from the tray menu.")
         elif not self.hidden_told:
@@ -400,12 +403,11 @@ class FanTray(QObject):
 
     def remove(self):
         """Idempotent: quitting reaches this both from quit_app() and from aboutToQuit."""
-        self.timer.stop()
         if self.removed:
             return
         self.removed = True
         for signal, slot in ((self.prefs.changed, self.pref_changed), (self.updater.changed, self.updater_changed),
-                             (self.updater.message, self.notify)):
+                             (self.updater.message, self.notify), (self.win.watch.changed, self.on_service)):
             try:
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):

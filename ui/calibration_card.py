@@ -6,6 +6,7 @@ one line saying when and how the laptop was calibrated. Starting is always the u
 Calibrate tab then asks once more before the fans get loud.
 """
 from html import escape
+import json
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
@@ -30,8 +31,14 @@ def check_items(state, profile, ac, speakers_free, usb_found, usb_name):
     ]
 
 
-def describe(calibration):
-    """One line for the installed calibration (core.calibration_state())."""
+def table_key(rows):
+    """A fan table as one string, to recognise the table the panel wrote (None for no table)."""
+    return json.dumps(rows, sort_keys=True, separators=(",", ":")) if rows else None
+
+
+def describe(calibration, unproven=False):
+    """One line for the installed calibration (core.calibration_state()). `unproven`: the table
+    came from a run in which every step was clean, so nothing ever showed where audio drops."""
     if calibration is None:
         return "Not calibrated yet: the fan service uses its built-in fan table."
     if calibration.get("error"):
@@ -39,6 +46,8 @@ def describe(calibration):
     kind = {"quick": "a quick auto-tune", "full": "a full auto-tune"}.get(calibration.get("preset"), "auto-tune")
     written = calibration.get("written")
     when = " on " + written.astimezone().strftime("%-d %b %Y") if written else ""
+    if unproven:
+        return f"Calibrated with {kind}{when}, but no step ever dropped: unproven for daily use."
     return f"Calibrated with {kind}{when}."
 
 
@@ -105,14 +114,14 @@ class CalibrationCard(QGroupBox):
         self.suggest = bool(on)
         self.redraw()
 
-    def show_state(self, calibration, checks, running=False, proposal=False, dry_run=False):
-        self.last = (calibration, checks, running, proposal, dry_run)
+    def show_state(self, calibration, checks, running=False, proposal=False, dry_run=False, unproven=False):
+        self.last = (calibration, checks, running, proposal, dry_run, unproven)
         self.redraw()
 
     def redraw(self):
         if self.last is None:
             return
-        calibration, checks, running, proposal, dry_run = self.last
+        calibration, checks, running, proposal, dry_run, unproven = self.last
         if running:
             mode = "running"
         elif proposal:
@@ -144,7 +153,7 @@ class CalibrationCard(QGroupBox):
             self.title.setText("Auto-tune has finished")
             self.text.setText("Review the proposed fan table and write it to finish calibration.")
         elif mode == "compact":
-            self.text.setText(describe(calibration))
+            self.text.setText(describe(calibration, unproven))
         else:
             self.title.setText("Finish setup: calibrate the fans for this laptop" if calibration is None
                                else "Calibrate the fans again")

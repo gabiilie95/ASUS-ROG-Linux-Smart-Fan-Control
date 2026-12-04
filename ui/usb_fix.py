@@ -15,8 +15,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QGroupBox, QHBoxLay
                                QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
                                QVBoxLayout)
 
+import commands
 import rogcore as core
 from charts import STATUS
+from mode_loan import ModeLoan
+from service_watch import ServiceWatcher
 
 STEPS = 3
 LENGTHS = {120: "About 10 minutes", 240: "About 17 minutes"}
@@ -93,10 +96,12 @@ def set_primary(button, on):
 class UsbFixCard(QGroupBox):
     runningChanged = Signal(bool)
 
-    def __init__(self, dry_run=False, blocked=lambda: None):
+    def __init__(self, dry_run=False, blocked=lambda: None, watch=None, loan=None):
         super().__init__("USB audio driver fix")
         self.dry_run = dry_run
         self.blocked = blocked       # () -> reason another panel action must finish first, or None
+        self.watch = watch or ServiceWatcher(self)
+        self.loan = loan or ModeLoan(self.watch, dry_run, self)    # the window's, shared with calibration
         self.st = None
         self.module = None
         self.process = None          # the test
@@ -106,7 +111,6 @@ class UsbFixCard(QGroupBox):
         self.err = b""
         self.events = 0
         self.stopping = False
-        self.restore_mode = None
         self.total_s = None
         self.name = None
         self.rows = []
@@ -276,28 +280,21 @@ class UsbFixCard(QGroupBox):
         argv = self.command(name, device)
         if argv is None:
             return
-        self.action, self.action_name = QProcess(self), name
-        self.action.finished.connect(self.action_done)
-        self.action.errorOccurred.connect(
-            lambda e: self.action_done(127, None, self.action.errorString())
-            if self.action and e == QProcess.FailedToStart else None)
+        self.action_name = name
         self.say("Waiting for the password dialog…")
+        self.action = commands.run(argv, self.action_done, self, root=True)
         self.update_buttons()
-        self.action.start(argv[0], argv[1:])
 
-    def action_done(self, code, _status=None, failure=None):
+    def action_done(self, result):
         if not self.action:
             return
-        out = failure or (bytes(self.action.readAllStandardOutput()) +
-                          bytes(self.action.readAllStandardError())).decode(errors="replace").strip()
-        self.action.deleteLater()
         self.action = None
-        if code == 0:
-            self.say(out or "Done.")
-        elif code in (126, 127) and not out:
+        if result.ok:
+            self.say(result.output or "Done.")
+        elif result.dismissed:
             self.say("Nothing changed: the password dialog was dismissed.")
         else:
-            self.say("Nothing changed: " + (out.removeprefix("error: ")[-400:] or "exit code %d" % code))
+            self.say("Nothing changed: " + result.problem().removeprefix("error: "))
         self.refresh()
 
     # -- the test -------------------------------------------------------------------------------
@@ -310,7 +307,7 @@ class UsbFixCard(QGroupBox):
     def fan_mode_to_switch(self):
         """The fan service's mode when the test should switch it to Off (it raises the fans when audio
         drops, which would hide the difference), else None."""
-        state, s = core.fan_service()
+        state, s = self.watch.poll()
         return s["mode"] if state == "Running" and s and s["mode"] != "off" else None
 
     def start_test(self):
@@ -334,11 +331,10 @@ class UsbFixCard(QGroupBox):
             return
         if mode:
             try:
-                core.request_fan_mode("off")
+                self.loan.borrow(mode)       # written to disk first, so the mode comes back whatever happens
             except (ValueError, OSError) as e:
                 self.say("Could not set the fan service to Off: %s" % e)
                 return
-            self.restore_mode = mode
         self.begin(argv, name)
 
     def begin(self, argv, name):
@@ -470,10 +466,8 @@ class UsbFixCard(QGroupBox):
         self.refresh()
 
     def give_back_mode(self):
-        mode, self.restore_mode = self.restore_mode, None
-        if mode:
-            try:
-                core.request_fan_mode(mode)
-            except (ValueError, OSError) as e:
-                self.say(self.message.text() + " Set the fan service back to %s on the Overview (%s)."
-                         % (core.FAND_MODES.get(mode, mode), e))
+        mode = self.loan.mode
+        problem = self.loan.give_back()
+        if problem:
+            self.say(self.message.text() + " The fan service goes back to %s as soon as it answers (%s)."
+                     % (core.FAND_MODES.get(mode, mode), problem))
