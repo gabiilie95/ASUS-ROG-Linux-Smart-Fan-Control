@@ -40,6 +40,18 @@ class VersionTest(unittest.TestCase):
         self.assertLess(up.tag_key("v0.1.9"), up.version_key("0.2.0-dev"))
         self.assertLess(up.tag_key("v0.9.0"), up.tag_key("v0.10.0"))
 
+    def test_release_candidates_sort_between_dev_and_the_release(self):
+        order = ["0.1.9", "0.2.0-dev", "0.2.0-rc1", "0.2.0-rc2", "0.2.0-rc10"]
+        keys = [up.version_key(v) for v in order]
+        self.assertEqual(keys, sorted(keys))
+        self.assertLess(keys[-1], up.tag_key("v0.2.0"))
+        self.assertTrue(up.is_newer("v0.2.0", "0.2.0-rc2"), "the release is offered over its RCs")
+        self.assertTrue(up.is_newer("v0.2.1", "0.2.0-rc2"))
+        self.assertFalse(up.is_newer("v0.1.0", "0.2.0-rc1"), "an RC is never downgraded")
+        self.assertEqual(up.version_key(" 0.2.0-rc3\n"), (0, 2, 0, 1, 3))
+        for bad in ("0.2.0-rc", "0.2.0-rc0", "0.2.0-rc1234", "0.2.0-beta1", "0.2.0-dev1", "0.2.0-RC1"):
+            self.assertIsNone(up.version_key(bad), bad)
+
     def test_is_newer(self):
         self.assertTrue(up.is_newer("v0.2.0", "0.2.0-dev"))
         self.assertTrue(up.is_newer("v0.2.1", "0.2.0"))
