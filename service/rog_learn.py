@@ -12,6 +12,14 @@ REPEAT_BOOST_S = 600    # a second boost in the same situation this soon doubles
 # several samples, and the airflow it raised has not arrived yet. The level still rises on each,
 # but only the first is evidence against a level.
 INCIDENT_S = 120
+# Within an incident the level rises at most this often. The fans need seconds to spin up and the
+# chipset longer to cool, so a boost every sample used to climb to full airflow before the first
+# step could act (2026-12-04: 0 -> 210 in 12 s, then hours of loud fans to come back down). The
+# quick answer to an incident is the boost's own extra airflow, which grows with each boost of the
+# incident and fades after the ramp's hold (rog_fand.Policy.step). Once that boost has every fan at
+# its cap the level stops rising: more learned airflow would add nothing now and only keep the fans
+# loud afterwards (2026-12-14: 15 -> 225 in one minute, the last two steps with the fans already full).
+RISE_PACE_S = 15
 MAX_LEVEL = 300         # three fans at 100
 PRIOR_DROPS = 0.5       # every level starts as if it had seen half a drop in learn_prior_h hours
 MAX_TALLY = 12          # levels with evidence kept per cell
@@ -370,18 +378,23 @@ class Memory:
     def rise(self, key, now, cap, in_force=None):
         """A drop boost in this cell: count it at the airflow that was in force and add airflow."""
         c = self.cells.setdefault(key, blank_cell())
-        recent = self.recent.setdefault(key, dict(boost_at=None, at_cap=0))
+        recent = self.recent.setdefault(key, dict(boost_at=None, at_cap=0, rise_at=None))
         old = self.level(key)
         since = math.inf if recent["boost_at"] is None else now - recent["boost_at"]
         again = since < REPEAT_BOOST_S
         recent["boost_at"] = now
-        if old >= cap:
+        paced = recent.get("rise_at") is not None and now - recent["rise_at"] < RISE_PACE_S
+        # The fans are already at full: the learned level is, or a boost has added the rest.
+        full = old >= cap or (in_force is not None and in_force >= cap)
+        if full:
             recent["at_cap"] += 1
             if recent["at_cap"] == 3:
                 self.notes.append(f"learned {key}: drops persist at full airflow; probably not cooling")
+        if old >= cap:
             # Drops even at full airflow say more air is not the cure here, so no level is known to
             # be bad: forget the evidence and let the hourly steps down bring the fans back once
-            # drops stop, instead of holding them at the cap until it fades.
+            # drops stop, instead of holding them at the cap until it fades. (With only the boost
+            # at full, the incident's first drop still counts against the level it started at.)
             c["tally"] = {}
         elif since >= INCIDENT_S:
             # The ramp may not have reached the level yet: the drop belongs to the lower airflow.
@@ -389,9 +402,13 @@ class Memory:
             # stall was already under way, whatever airflow has been asked for since.
             c["tally"].setdefault(old if in_force is None else min(old, in_force), [0, 0])[1] += 1
         self.cache.clear()
-        # Always up at once, by a fixed step (doubled on a quick repeat): the audio is dropping now.
+        # Up at once, by a fixed step (doubled on a quick repeat): the audio is dropping now.
         # How far the level comes back down afterwards is decided by the evidence.
-        step = self.cfg["learn_up_step"] * (2 if again else 1)
+        # Not again before the last step has had RISE_PACE_S to act, and not once the fans are full.
+        rising = not (paced or full)
+        step = self.cfg["learn_up_step"] * (2 if again else 1) if rising else 0
+        if rising:
+            recent["rise_at"] = now
         c.update(level=max(old, min(cap, max(old + step, self.floor(key)))), clean_s=0, drops=c["drops"] + 1,
                  last_drop=datetime.now(timezone.utc).isoformat(timespec="seconds"))
         self.prune(c, key)

@@ -66,19 +66,37 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(list(p.memory.cells), ["50|55"])
         self.assertEqual(p.margins, {"0": 0, "50": 10, "110": 0, "140": 0})
         self.assertEqual(bad(8)[0], (55, 50, 90), "then the learned level, spread by noise")
-        bad(10)
-        self.assertEqual((cell["level"], cell["tally"], cell["drops"]), (90, {0: [0, 1]}, 2),
+        self.assertEqual(bad(10)[0], (75, 70, 100),
+                         "a second boost of the incident adds the extra again, at once")
+        self.assertEqual((cell["level"], cell["tally"], cell["drops"]), (30, {0: [0, 1]}, 2),
+                         "but the level waits until the first step has had RISE_PACE_S to act")
+        bad(20)
+        bad(22)
+        self.assertEqual((cell["level"], cell["tally"]), (90, {0: [0, 1]}),
                          "a repeat within ten minutes doubles the step, but is the same incident")
         self.assertEqual(p.memory.estimate("50|55")["estimate"], 15, "one step above the level that dropped")
-        for t in range(12, 50, 2):
+        for t in range(24, 90, 2):
             floors, _ = bad(t)
-        self.assertEqual(cell["level"], 155, "35/40/70 saturates 155 points up")
-        self.assertEqual(cell["tally"], {}, "drops at full airflow are no evidence about airflow")
-        self.assertEqual(p.memory.estimate("50|55")["estimate"], 0)
-        self.assertEqual(floors, (100, 100, 100))
+        self.assertEqual(floors, (100, 100, 100), "the boosts have every fan full")
+        self.assertEqual(cell["level"], 90, "so the level stops: more would add nothing now, and stay loud after")
+        self.assertEqual(cell["tally"], {0: [0, 1]}, "the incident's first drop still counts")
+        self.assertEqual(p.memory.estimate("50|55")["estimate"], 15)
         full = [n for n in p.memory.notes if "drops persist at full airflow" in n]
         self.assertEqual(len(full), 1, "logged once")
         self.assertEqual(p.memory.wait("50|55"), CFG["clean_s"], "so it steps down after a clean hour")
+
+    def test_drops_with_the_learned_level_at_full_airflow_are_no_evidence(self):
+        memory = fand.Memory(CFG)
+        memory.cells["50|55"] = fand.blank_cell(level=155)    # 35/40/70 saturates 155 points up
+        memory.cells["50|55"]["tally"] = {30: [0, 1]}
+        p = fand.Policy(CFG, memory)
+        for t in range(0, 12, 2):
+            floors, _ = p.step(t, 80, 10, active=True, traffic=True, drops=5, board=60)
+        cell = memory.cells["50|55"]
+        self.assertEqual(floors, (100, 100, 100))
+        self.assertEqual((cell["level"], cell["tally"]), (155, {}),
+                         "more air is not the cure here, so no level is known to be bad")
+        self.assertEqual(memory.estimate("50|55")["estimate"], 0, "and the hourly steps down can begin")
 
     def test_step_down_requires_clean_active_time_in_the_same_cell(self):
         memory = fand.Memory(CFG)
@@ -567,7 +585,8 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("cell=50|65 in_cell_s=0 drops=2 gpu_w=70 smoothed_gpu_w=70 cpu_w=20 board_c=70 "
                       "cpu_c=55 gpu_c=60 rpm=3000/3100/4000 floors=35/40/70 level=0->30 bad=0 "
                       "target=55/50/70 estimate=15 proven=- evidence=1/0h profile=performance dimm_a_c=", report[0])
-        self.assertRegex(report[0], r" wifi_c=\S+ disk_mbps=\S+ net_mbps=\S+/\S+$")
+        self.assertRegex(report[0], r" wifi_c=\S+ disk_mbps=\S+ net_mbps=\S+/\S+ disk_1m_mbps=\S+/\S+ "
+                                    r"disk_15m_mbps=\S+/\S+ board_15m_c=\S+ profile_s=\S+$")
         self.assertEqual(report[0].count("\n"), 0)
         self.assertFalse(self.actuator.receipt.exists())
         self.assertEqual(self.command.call_args_list[-4].args[0][-1],
@@ -1385,16 +1404,20 @@ class LearningTest(unittest.TestCase):
         board = dict(dict.fromkeys(sensors.BOARD_TEMPS), dimm_a_c=52.5, ssd1_c=41.9)
         io = dict(disk={"nvme0n1": [812.04, 3.0], "nvme1n1": [0.0, None]}, net={"wlan0": [1.21, 0.3]},
                   disk_read_mbps=812.04, disk_write_mbps=3.0, net_rx_mbps=1.21, net_tx_mbps=0.3)
+        history = dict(disk_1m_mbps=(0.04, 2.5), disk_15m_mbps=(91.47, 30.0), board_15m_c=(51, 56.5),
+                       profile_s=612.3)
         self.assertEqual(
-            fand.drop_report(values, board, p.last_boost, io),
+            fand.drop_report(values, board, p.last_boost, io, history),
             "drop conditions: cell=0|0 in_cell_s=1242 drops=12 gpu_w=18.2 smoothed_gpu_w=18.2 cpu_w=31 "
             "board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/- floors=0/0/0 level=0->30 bad=0 "
             "target=10/10/10 estimate=15 proven=- evidence=1/0h profile=performance "
             "dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=- "
-            "disk_mbps=nvme0n1:812/3,nvme1n1:0/- net_mbps=1.2/0.3")
+            "disk_mbps=nvme0n1:812/3,nvme1n1:0/- net_mbps=1.2/0.3 "
+            "disk_1m_mbps=0/2.5 disk_15m_mbps=91.5/30 board_15m_c=51/56.5 profile_s=612.3")
         report = fand.drop_report({}, {}, p.last_boost)
         self.assertIn("profile=- ", report)
-        self.assertTrue(report.endswith(" disk_mbps=- net_mbps=-/-"), "no I/O reading yet")
+        self.assertTrue(report.endswith(" disk_mbps=- net_mbps=-/- disk_1m_mbps=-/- disk_15m_mbps=-/- "
+                                        "board_15m_c=- profile_s=-"), "no I/O reading yet")
         # Still one "key=value" per space-separated field.
         self.assertTrue(all("=" in field for field in report.removeprefix("drop conditions: ").split(" ")))
 
@@ -1417,7 +1440,7 @@ class LearningTest(unittest.TestCase):
         # points per fan and were back at zero after 2.5 clean hours, so the crackle returned every evening.
         p = fand.Policy(self.ONE_ROW)
         boosts, dropped = self.plant(p, 0, 600)
-        self.assertEqual(boosts, 3, "0 -> 30 -> 90 -> 150")
+        self.assertEqual(boosts, 4, "0 -> 30 -> 90 -> 150, a step at most every RISE_PACE_S")
         self.assertLess(dropped, 12)
         self.assertEqual(cell_of(p.memory), (150, 15), "one incident: only level 0 is known to drop")
         self.assertEqual({k: round(v[1], 2) for k, v in p.memory.cells["0|0"]["tally"].items() if v[1]}, {0: 1})
@@ -1428,7 +1451,7 @@ class LearningTest(unittest.TestCase):
         # five hours later and then holds one step above it.
         log = []
         boosts, dropped = self.plant(p, 9600, 86400, log=log)
-        self.assertEqual((boosts, [round(t / 3600, 1) for t in log]), (2, [3.0, 7.8]))
+        self.assertEqual((boosts, [round(t / 3600, 1) for t in log]), (2, [3.1, 7.8]))
         self.assertLessEqual(dropped, 4)
         self.assertEqual(cell_of(p.memory), (120, 120), "one step above the level that dropped")
         estimate = p.memory.estimate("0|0")
@@ -1522,7 +1545,7 @@ class LearningTest(unittest.TestCase):
         self.plant(p, 0, 20 * hour, step=10)
         self.assertEqual(cell_of(p.memory), (120, 120))
         boosts, dropped = self.plant(p, 20 * hour, 120, limit=170)
-        self.assertEqual((boosts, p.memory.cells["0|0"]["level"]), (2, 210), "120 -> 150 -> 210 within seconds")
+        self.assertEqual((boosts, p.memory.cells["0|0"]["level"]), (3, 210), "120 -> 150 -> 210 within half a minute")
         self.assertLess(dropped, 8)
         self.assertGreaterEqual(sum(p.ramp.floors), 170)
         boosts, _ = self.plant(p, 20 * hour + 120, 12 * hour, limit=170, step=10)
@@ -1694,7 +1717,7 @@ class LoopFaultTest(unittest.TestCase):
         with patch.object(fand, "atomic_write", side_effect=writer):
             for now in (0, 2, 4, 6, 8):
                 service.step(now)       # before the fix: OSError out of the first sample
-            self.assertEqual(service.memory.cells["50|65"]["level"], 90, "the drops were learned from")
+            self.assertEqual(service.memory.cells["50|65"]["level"], 30, "the drops were learned from")
             self.assertTrue(service.memory.urgent, "and stay to be saved")
             self.assertFalse((self.path / "state.json").exists())
             raised = ",".join(f"{t}c:{p}" for t, p in fand.build_curves(BASE, service.policy.ramp.floors)["mid"])
@@ -1862,6 +1885,66 @@ class LoopFaultTest(unittest.TestCase):
         self.assertEqual((self.path / "2026-12-04T13-00-02.000+00-00.csv").read_text().splitlines()[0][:7], "t,gpu_w")
 
 
+class IncidentPaceTest(unittest.TestCase):
+    """2026-12-04: four drop bursts in 12 s on a Balanced desktop took the level from 0 to 210
+    (the cap) before the fans had spun up, then the drops stopped by themselves. Coming back down
+    at 15 points per clean hour meant about 14 hours of loud fans in that situation."""
+
+    def test_a_short_incident_is_answered_by_the_boost_not_the_learned_level(self):
+        p = fand.Policy(DEFAULTS)
+        floors = []
+        for t in range(0, 300, 2):
+            f, _ = p.step(t, 20, 10, active=True, traffic=True, drops=40 if 2 <= t <= 14 else 0, board=56)
+            floors.append(f)
+        self.assertEqual(p.cell, "0|55")
+        self.assertEqual(p.memory.level("0|55"), 30, "one step: the others came before it could act")
+        self.assertEqual(floors[7], (40, 40, 70), "while the boosts add up: 1, 2, 3 times +10/+10/+20")
+        self.assertEqual(floors[-1], fand.spread((0, 0, 0), 30, DEFAULTS["noise_weights"], DEFAULTS["learn_cap"]),
+                         "and two minutes later only the learned level is left")
+        tally = p.memory.cells["0|55"]["tally"]
+        self.assertEqual({k: round(v[1], 2) for k, v in tally.items() if v[1]}, {0: 1.0}, "one drop, at level 0")
+
+    def test_the_boost_streak_ends_with_the_incident(self):
+        p = fand.Policy(DEFAULTS)
+        for t in (0, 2, 4, 6):
+            p.step(t, 20, 10, active=True, traffic=True, drops=40, board=56)
+        self.assertEqual(p.streak, 2)
+        t = 6 + fand.INCIDENT_S
+        for t in (t, t + 2):
+            floors, event = p.step(t, 20, 10, active=True, traffic=True, drops=40, board=56)
+        self.assertEqual((event, p.streak), ("USB drop boost", 1), "a new incident starts at one boost again")
+        self.assertEqual(fand.RISE_PACE_S, 15)
+
+    def test_the_level_stops_rising_once_the_fans_are_full(self):
+        # 2026-12-14, Balanced, light GPU, board 65 °C, CPU at 85-90 W: a minute of drops took the
+        # level 15 -> 45 -> 105 -> 165 -> 225, the last two with the boosts already at 100/100/100.
+        p = fand.Policy(DEFAULTS)
+        p.memory.cells["25|65"] = fand.blank_cell(level=15)
+        full_at = None
+        for t in range(0, 300, 2):
+            floors, _ = p.step(t, 30, 85, active=True, traffic=True, drops=20 if 2 <= t <= 62 else 0, board=65)
+            if full_at is None and floors == (100, 100, 100):
+                full_at = t
+        self.assertEqual(p.cell, "25|65")
+        self.assertEqual(full_at, 28, "the boosts have every fan at 100 within half a minute")
+        self.assertEqual(p.memory.level("25|65"), 105, "two steps, then none: the fans were already full")
+        tally = p.memory.cells["25|65"]["tally"]
+        self.assertEqual({k: round(v[1], 2) for k, v in tally.items() if v[1]}, {15: 1.0},
+                         "one drop, at the level the incident started at")
+
+    def test_history_looks_back_fifteen_minutes(self):
+        h = fand.History()
+        for t in range(0, 1200, 2):
+            busy = t < 900
+            h.add(t, dict(disk_read_mbps=100.0 if busy else 0.0, disk_write_mbps=None), 50 + t / 100)
+        summary = h.summary(1198)
+        self.assertEqual(summary["disk_1m_mbps"], (0.0, None))
+        self.assertAlmostEqual(summary["disk_15m_mbps"][0], 100 * 301 / 451, places=3)
+        self.assertEqual([round(v, 2) for v in summary["board_15m_c"]], [52.98, 61.98])
+        self.assertEqual(fand.History().summary(0), dict(disk_1m_mbps=(None, None),
+                                                         disk_15m_mbps=(None, None), board_15m_c=None))
+
+
 class ReviewFixes2Test(unittest.TestCase):
     """Regressions from the 2026-12 review of the learning rules, the usbmon reader and the config."""
     ONE_ROW = LearningTest.ONE_ROW
@@ -1873,7 +1956,8 @@ class ReviewFixes2Test(unittest.TestCase):
         for t in (0, 2, 4, 6, 8, 10):
             p.step(t, 15, 20, active=True, traffic=True, drops=40, board=50)
         cell = p.memory.cells["0|0"]
-        self.assertEqual((cell["level"], cell["drops"]), (150, 3), "the airflow still rises on every boost")
+        self.assertEqual((cell["level"], cell["drops"]), (30, 3),
+                         "the boosts add airflow; the level rises once (RISE_PACE_S)")
         self.assertEqual(cell["tally"], {0: [0, 1]})
         self.assertEqual(p.memory.estimate("0|0")["estimate"], 15)
         # Clean for three minutes, then it drops again: a new incident, at the level then in force.
@@ -1881,7 +1965,7 @@ class ReviewFixes2Test(unittest.TestCase):
             p.step(t, 15, 20, active=True, traffic=True, board=50)
         for t in (200, 202):
             p.step(t, 15, 20, active=True, traffic=True, drops=40, board=50)
-        self.assertEqual({k: round(v[1], 2) for k, v in cell["tally"].items() if v[1]}, {0: 1, 150: 1})
+        self.assertEqual({k: round(v[1], 2) for k, v in cell["tally"].items() if v[1]}, {0: 1, 30: 1})
         self.assertEqual(fand.INCIDENT_S, 120)
 
     def test_small_separate_drops_boost_and_are_not_clean_time(self):
