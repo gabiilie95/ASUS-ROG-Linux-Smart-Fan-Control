@@ -433,9 +433,19 @@ streamed cleanly and how often it dropped.
   nothing about it.
 - **Breaking point:** one step (`learn_down_step`, 15) above the highest level that does not pass.
   This is the cell's estimate. The cell does not step below it.
-- **Up:** a drop boost still acts at once, whatever the evidence says: the sample that sees the
-  drops gets +10/+10/+20, and the level rises by 30 (`learn_up_step`), or by 60 when the cell's last
-  boost was under ten minutes ago.
+- **Up:** a drop boost still acts at once, whatever the evidence says. The sample that sees the
+  drops gets +10/+10/+20, and every further boost of the same incident adds that again, so the
+  fans climb fast (three boosts: +30/+30/+60 for about a minute, then the ramp brings them back
+  down). The level rises by 30 (`learn_up_step`), or by 60 when the cell's last boost was under ten
+  minutes ago, but at most once every 15 seconds: the fans need seconds to spin up and the chipset
+  longer to cool. On 2026-12-04 a short incident in Balanced (four drop bursts in 12 seconds, which
+  then stopped by themselves) took the level from 0 to the cap of 210 before the first step could
+  act. Coming down at one step per clean hour, that meant about 14 hours of loud fans in a common
+  situation. The same incident now leaves 30. The level also stops rising once the boosts have every
+  fan at 100: more learned airflow would add nothing then, and only keep the fans loud afterwards.
+  On 2026-12-14 a minute of drops in Balanced (light GPU, board 65 °C, CPU at 85-90 W) still took
+  the level from 15 to 225, the last two steps with the fans already full. The same minute now
+  leaves 105.
 - **Down:** after one hour (`clean_s`) of clean streaming at its level, a cell above its breaking
   point steps down by 15. So there is at most one step down per hour.
 - **One drop is not a verdict:** after an isolated drop at a level with clean hours behind it, the
@@ -461,8 +471,10 @@ streamed cleanly and how often it dropped.
 - **Table change:** each cell is converted so that every fan keeps at least its learned floor. Its
   clean time moves with it; drops move to the nearest level with no more airflow.
 - **Full airflow:** a drop with a cell already at its cap means more air is not the cure, so the
-  cell forgets its evidence and steps down hourly again once the drops stop. Three such boosts in a
-  row log "drops persist at full airflow; probably not cooling" once.
+  cell forgets its evidence and steps down hourly again once the drops stop. A drop while only the
+  boosts have the fans at 100 stops the level rising but keeps the evidence: the incident's first
+  drop still counts against the level it started at. Three boosts at full airflow, either way, log
+  "drops persist at full airflow; probably not cooling" once.
 - Presets, Off, the sensor fallback and the ramp timing work as before. Learned levels apply in
   auto mode whether or not audio is playing.
 
@@ -483,7 +495,7 @@ Each boost writes one line to the journal with the conditions at that moment
 (`journalctl -u rog-fand | grep "drop conditions"`):
 
 ```
-drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 estimate=15 proven=- evidence=1/0.3h profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3
+drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 estimate=15 proven=- evidence=1/0.3h profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3 disk_1m_mbps=640.2/2.8 disk_15m_mbps=91.5/30 board_15m_c=51/56.5 profile_s=612
 ```
 
 - `in_cell_s`: time in this cell. `drops`: skipped packets in the sample. `rpm`, `floors` and
@@ -494,6 +506,12 @@ drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5
   alone show to be safe, `evidence` the recent drops and streaming hours behind both (faded).
 - `disk_mbps`: read/write MB/s per SSD in the 2 s before the drop. `net_mbps`: received/sent MB/s
   over all network interfaces. High values here point at chipset traffic rather than heat.
+- `disk_1m_mbps` and `disk_15m_mbps`: mean read/write MB/s over all SSDs in the last minute and the
+  last 15 minutes. `board_15m_c`: the board's lowest/highest temperature in those 15 minutes.
+  `profile_s`: seconds since the platform profile last changed. A drop can follow the chipset work
+  that heated it by minutes: on 2026-12-04, more than an hour of SSD traffic in Performance gave
+  no drops, but drops came 10 minutes after a switch to Balanced and 4 minutes after the traffic
+  ended. The per-sample rates showed an idle disk.
 - Level changes appear as events, for example `learned 0|0: level 135 -> 120 (clean 60 min)` or
   `learned 0|0: level 120 -> 105 (retry after 41 h clean)`.
 

@@ -25,7 +25,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-from rog_learn import (INCIDENT_S, MAX_LEVEL, MAX_TALLY, NOISE_EXPONENT, PRIOR_DROPS, REPEAT_BOOST_S,   # noqa: F401
+from rog_learn import (INCIDENT_S, MAX_LEVEL, MAX_TALLY, NOISE_EXPONENT, PRIOR_DROPS, REPEAT_BOOST_S,
+                       RISE_PACE_S,   # noqa: F401
                        STATE_VERSION, Memory, blank_cell, cap_level, gamma_p, gamma_quantile, multiple,
                        number, row_for, spread, triple, validate_table)
 from rog_sensors import (BOARD_TEMPS, FANS, IO_TOTALS, PROFILE, IoRates, Sensors, Suspend, UsbMonitor,
@@ -57,12 +58,13 @@ OLD_TIMING_DEFAULTS = {"fall_s": (60,), "hold_s": (60,), "down_step_s": (20,), "
 # they are dropped on load instead of rejected. (learn_probe_s: ignored since 0.11, retries follow
 # the evidence; it stays in config.example.json until installs that reject unknown keys are gone.)
 DEPRECATED_KEYS = {"learn_probe_s"}
-BOOST = (10, 10, 20)    # temporary extra for the sample that sees the drops, middle-heavy
+BOOST = (10, 10, 20)    # temporary extra per boost of an incident, middle-heavy (see Policy.step)
 GPU_BAND_HYST_W = 5
 BOARD_BAND_HYST_C = 3
 # A sample with drops says the airflow of the last minute was not clean, even when it is too small
 # to boost on: no clean time is credited this long after one.
 DROP_SHADOW_S = 60
+HISTORY_S = 900          # the drop report's look back at disk traffic and board temperature
 RESUME_QUIET_S = 10     # after a suspend, streams restart and devices re-enumerate: ignore drops
 CSV_KEEP_DAYS = 30
 CSV_NAME_RE = re.compile(r"\d{4}-\d\d-\d\dT[0-9.+-]+\.csv")      # only what SampleCsv itself writes
@@ -320,6 +322,7 @@ class Policy:
         self.cell, self.cell_since = "0|0", None
         self.row = cfg["table"][0]
         self.last_boost = None
+        self.boost_at, self.streak = None, 0     # the current incident's boosts
         self.last_drop = -math.inf    # the last sample with drops, boosted or not
         self.reset_control()
 
@@ -413,6 +416,11 @@ class Policy:
         learned = spread(row["floors"], level, weights, cap)
         event = None
         if boosted:
+            # Boosts of one incident: each adds BOOST again, so the airflow climbs fast while the
+            # learned level, which stays for hours, rises only every RISE_PACE_S (Memory.rise).
+            fresh = self.boost_at is None or now - self.boost_at >= INCIDENT_S
+            self.streak = 1 if fresh else self.streak + 1
+            self.boost_at = now
             self.forget_drops()
             event = "USB drop boost"
             if learn:
@@ -442,16 +450,44 @@ class Policy:
         if degraded:
             target = [max(v, floor) for v, floor in zip(target, cfg["fallback"])]
         if boosted:
-            target = [v + extra for v, extra in zip(target, BOOST)]
+            target = [v + extra * self.streak for v, extra in zip(target, BOOST)]
         return self.ramp.step([min(100, v) for v in target], now, cfg, board, mode_changed), event
 
 
-def drop_report(values, board, info, rates=None):
+
+class History:
+    """The last HISTORY_S of disk traffic and board temperature, for the drop report. A stall can
+    come minutes after the chipset work that heated it: on 2026-12-04 an hour of SSD traffic ended
+    about four minutes before the drops, which the report's two-second rates could not show."""
+    def __init__(self, seconds=None):
+        self.seconds = seconds or HISTORY_S
+        self.samples = deque()
+
+    def add(self, now, rates, board_c):
+        rates = rates or {}
+        self.samples.append((now, rates.get("disk_read_mbps"), rates.get("disk_write_mbps"), board_c))
+        while self.samples and now - self.samples[0][0] > self.seconds:
+            self.samples.popleft()
+
+    def summary(self, now):
+        """Mean disk read/write MB/s over the last minute and the whole window, and the board's
+        lowest/highest temperature in the window (None where nothing was read)."""
+        def mean(window, i):
+            values = [s[i] for s in self.samples if now - s[0] <= window and s[i] is not None]
+            return sum(values) / len(values) if values else None
+        boards = [s[3] for s in self.samples if s[3] is not None]
+        return dict(disk_1m_mbps=(mean(60, 1), mean(60, 2)),
+                    disk_15m_mbps=(mean(self.seconds, 1), mean(self.seconds, 2)),
+                    board_15m_c=(min(boards), max(boards)) if boards else None)
+
+
+def drop_report(values, board, info, rates=None, history=None):
     """One journal line with the conditions of a drop boost (`info` is Policy.last_boost), so a
     stutter can be traced to its load, temperatures, airflow and chipset traffic (`rates`, from
     IoRates: disk_mbps is read/write per SSD, net_mbps is received/sent) afterwards. `estimate` is
     the cell's breaking point after this drop, `proven` the level clean hours alone show to be safe,
-    `evidence` the faded drops/streaming hours behind both."""
+    `evidence` the faded drops/streaming hours behind both. `history` adds the minutes before
+    (History.summary, with `profile_s`: seconds since the platform profile last changed)."""
     def show(v):
         if isinstance(v, (list, tuple)):
             return "/".join(show(x) for x in v)
@@ -465,6 +501,10 @@ def drop_report(values, board, info, rates=None):
                   target=info["target"], estimate=estimate["estimate"], proven=estimate["proven"],
                   evidence=f"{estimate['evidence_drops']:g}/{estimate['stream_h']:g}h",
                   profile=values.get("profile"), **board, **io_summary(rates))
+    history = history or {}
+    fields.update(disk_1m_mbps=history.get("disk_1m_mbps", (None, None)),
+                  disk_15m_mbps=history.get("disk_15m_mbps", (None, None)),
+                  board_15m_c=history.get("board_15m_c"), profile_s=history.get("profile_s"))
     return "drop conditions: " + " ".join(f"{k}={show(v)}" for k, v in fields.items())
 
 
@@ -830,6 +870,8 @@ class Service:
         self.policy = Policy(cfg, self.memory)
         self.sensors = Sensors()
         self.io_rates = IoRates()
+        self.history = History()
+        self.profile_since = None
         self.stop = threading.Event()
         self.usbmon = UsbMonitor(self.stop)
         self.samples = SampleCsv() if cfg["log_csv"] and not dry else None
@@ -861,6 +903,7 @@ class Service:
         self.policy.forget_drops()
         self.sensors.resume()
         self.io_rates.previous = None
+        self.history = History()       # the clock stood still: older samples would look recent
         self.usbmon.resume()
         self.faults.reset()
         self.quiet_until = now + RESUME_QUIET_S
@@ -895,7 +938,8 @@ class Service:
         profile = self.gaps.profile(values["profile"])
         if profile != self.last_profile:
             self.event(f"platform profile: {profile}")
-            self.last_profile = profile
+            self.last_profile, self.profile_since = profile, now
+        self.history.add(now, rates, values.get("board_c"))
         if not self.dry:
             self.read_selected_mode()
         problems = [("RAPL CPU W unreadable or awaiting delta" if k == "cpu_w"
@@ -921,7 +965,9 @@ class Service:
             degraded=degraded, mode=self.mode, controlled=controlled, board=values.get("board_c"))
         if boost:
             self.event(boost)
-            logging.info("%s", drop_report(values, read["board"], self.policy.last_boost, read["rates"]))
+            history = dict(self.history.summary(now), profile_s=None if self.profile_since is None
+                           else now - self.profile_since)
+            logging.info("%s", drop_report(values, read["board"], self.policy.last_boost, read["rates"], history))
         for note in self.memory.notes:
             self.event(note)
         self.memory.notes.clear()
