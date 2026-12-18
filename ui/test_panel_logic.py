@@ -313,11 +313,14 @@ class ActionTest(unittest.TestCase):
             self.assertIn("from this checkout", note)
             self.assertEqual(core.build_action("cpu-undo", {})[0], ["pkexec", "/usr/bin/bash", core.SETUP, "undo"])
             self.assertEqual(core.build_action("usb-drop-check", {})[0][:3], ["pkexec", "/usr/bin/bash", core.USB_DROP])
+            self.assertEqual(core.build_action("usb-timing", {})[0],
+                             ["pkexec", "/usr/bin/python3", "-IB", core.USB_TIMING, "--seconds", "30"])
 
     def test_the_installed_panel_runs_only_root_owned_scripts(self):
         with patch.object(core, "INSTALLED", True):
             with patch.object(core, "root_owned", return_value=False):
-                for name, body in (("cpu-cap", {"cap": 70}), ("cpu-undo", {}), ("usb-drop-check", {})):
+                for name, body in (("cpu-cap", {"cap": 70}), ("cpu-undo", {}), ("usb-drop-check", {}),
+                                   ("usb-timing", {})):
                     with self.assertRaisesRegex(ValueError, "not a root-owned file"):
                         core.build_action(name, body)
                 self.assertFalse(commands.plan("cpu-undo", {}, True)["ok"])
@@ -406,10 +409,11 @@ class LearnedTextTest(unittest.TestCase):
         self.assertEqual(self.text(), ["Now: 110–140 W · 65–75 °C  +0/0/0", "No evidence here yet", "Nothing added here"])
         self.assertEqual(self.text(estimate=15, level=15, added=[5, 5, 5], next_down_s=600)[1],
                          "Assumed +15, untested here")
+        self.assertEqual(self.text(precool=30)[-1], "Board warming · temporarily adding +30 points")
 
     def test_evidence_reads_as_before(self):
-        self.assertEqual(self.text(stream_h=5.4)[1], "Safe from ~+0 (90% not proven yet) · 0 drops in 5.4 h")
-        self.assertEqual(self.text(stream_h=0, evidence_drops=1.0)[1], "Safe from ~+0 (90% not proven yet) · 1 drop in 0 h")
+        self.assertEqual(self.text(stream_h=5.4)[1], "Estimated floor ~+0 (90% not proven yet) · 0 drops in 5.4 h")
+        self.assertEqual(self.text(stream_h=0, evidence_drops=1.0)[1], "Estimated floor ~+0 (90% not proven yet) · 1 drop in 0 h")
 
     def test_an_inherited_level_is_named_as_such(self):
         """The cell's own hours and drops did not set the level, so they are not its reason."""
@@ -420,7 +424,7 @@ class LearnedTextTest(unittest.TestCase):
                          "+120 taken from a cooler situation · no evidence here yet")
         own = self.text(level=150, added=[50, 50, 50], estimate=150, inherited=120, stream_h=9, evidence_drops=2,
                         next_down_s=1200, held=True)
-        self.assertEqual(own[1], "Safe from ~+150 (90% not proven yet) · 2 drops in 9 h")
+        self.assertEqual(own[1], "Estimated floor ~+150 (90% not proven yet) · 2 drops in 9 h")
 
 
 class CalibrationLineTest(unittest.TestCase):

@@ -1,6 +1,9 @@
 # Reporting the crackle
 
-Two drafts, for two audiences. Nothing here has been sent.
+The project log records that the Linux report was sent on 2026-11-16. Keep the original
+for context. For follow-up, use the [December evidence review](../README.md#rechecking-the-recordings-and-logs-2026-12-18).
+The USB error percentage is an estimate, and the internal audio test preceded the USB
+capture by about a minute. The recordings cannot establish simultaneous failures.
 
 ## 1. Linux kernel developers: `linux-usb-report.txt`
 

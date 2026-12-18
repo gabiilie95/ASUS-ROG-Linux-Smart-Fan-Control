@@ -135,13 +135,15 @@ def learned_text(s):
             lines.append("No evidence here yet" if not learning["estimate"] else
                          "Assumed +%g, untested here" % learning["estimate"])
         else:
-            # "Safe from": the breaking point, in points over the three fans. In brackets the level
+            # The estimated floor is the breaking point, in points over the three fans. In brackets the level
             # that clean hours alone prove at the service's confidence. Then the recent (fading) evidence.
             proven = learning.get("proven")
-            lines.append("Safe from ~+%g (%.0f%% %s) · %s" % (
+            lines.append("Estimated floor ~+%g (%.0f%% %s) · %s" % (
                 learning["estimate"], 100 * learning.get("confidence", 0.9),
                 "not proven yet" if proven is None else f"+{proven:g}", seen))
-    if wait is None:
+    if learning.get("precool"):
+        lines.append("Board warming · temporarily adding +%g points" % learning["precool"])
+    elif wait is None:
         if follows and learning.get("estimate") is None:
             lines.append("Follows a cooler situation")
         elif not follows:

@@ -3,17 +3,40 @@
 Machine: ASUS ROG Strix G814JZ, i9-13980HX, RTX 4080, HM770 chipset, BIOS 334.
 Audio: Universal Audio Volt 2 on USB (via ThinkPad Thunderbolt 4 dock), internal speakers, NVIDIA HDMI.
 
-## Status (2026-11-16, after the 13:10 freeze and reboot)
+## Status (2026-12-18)
 
-**Crackle: cause found and fixed with fan curves. Graphics memory: Jellyfin fixed (software-drawn web layer); the game still fills the card.**
+**Cooling helped in repeat tests, but USB packet loss still occurs.** The component responsible
+remains unidentified. The [smart fan service](#smart-fan-service) now manages the fan curves in
+Auto. The November tests below describe earlier configurations.
 
-The laptop's chipset stalls for about 1 ms at a time when the board gets hot. Each stall makes
-the chipset's USB controller skip about 9 audio packets to the Volt 2 and makes the internal
-sound controller underrun. That is the crackle. The original Performance fan curve topped out at
+The service journal showed two different situations (local time, EST).
+
+- **Dec 14, 18:23:40–18:30:26.** The controller had already requested 100/100/100% at 18:22:34.
+  All 162 boost records showed those same minimums, fan speeds of 6100–6300 / 6800–7000 /
+  7300–7400 rpm and SEN3 at 84–91 °C. The triggering samples alone accounted for 41,053
+  skipped packets. Repeated boosts can belong to one incident. These measurements show the
+  limit of fan control and leave open whether reducing heat input would help.
+- **Dec 15, 12:43:23.** At 49.2 W smoothed GPU power and 63 °C SEN3, the learner was still
+  in the 50 W band, but the fan minimums had fallen to 0/0/4%. The triggering sample lost
+  43 packets. The revised policy keeps 35/40/70% in this case. A simulation reproduced the
+  old minimums and verified the change. Whether this prevents the dropout needs a hardware test.
+
+On Dec 18 the installed service reported 99 skipped packets since startup, none during
+stream warm-up. A two-minute check at 09:07–09:09 saw 960,062 additional Volt 2 packets
+with zero skips (GPU 22–45 W, SEN3 53–58 °C). This was a light-load check of the existing
+installation. The revised policy ran offline against 4,651 samples in `data/logs/`. It raised
+at least one fan minimum in 108 samples and lowered none. The historical logs cannot predict
+how the changed airflow would affect packet loss.
+
+## Initial findings (2026-11-16, after the 13:10 freeze and reboot)
+
+The USB capture showed bursts of about 9 missing Volt 2 packets, roughly 1 ms of audio.
+The internal sound controller also showed underruns. A heat-sensitive stall on a shared
+chipset path is one explanation. The original Performance fan curve topped out at
 84 % / 69 % / 43 % (CPU / GPU / middle fan).
 
-Fix in place: `tools/fans-max.sh` – Performance profile, all three fans 100 % from 70 °C.
-asusd saved it in `/etc/asusd/fan_curves.ron`; it survived the reboot.
+For this test, `tools/fans-max.sh` set all three fans to 100 % from 70 °C in Performance.
+asusd saved the curve in `/etc/asusd/fan_curves.ron` and it survived the reboot.
 - Middle fan alone at 100 % (`tools/fans-mid-max.sh`) was clean at ~128 W GPU but left about
   16 stalls/s at ~153 W with the CPU uncapped (board 87 °C). All three at 100 % took that to 0.
 - Undo: `tools/fans-original.sh`.
@@ -32,17 +55,69 @@ the heat that does.
 | Check | Result |
 |---|---|
 | Digital signal PipeWire sends to the Volt 2 (sink monitor) | no clicks above 17.5 kHz in 31 s |
-| Phone recordings of the speakers, same minute | 30–87 clicks above 17.5 kHz each |
-| USB capture of the Volt 2 (usbmon, 30 s) | 9.5 % of playback packets skipped by the chipset xHCI (status -18, 0 bytes), 84 stalls/s, ~9 packets each |
-| Internal sound controller, silence played straight to `hw:0,0` | ~75 DMA underruns/s at the same time |
+| Phone recordings at 12:02, 12:03 and 12:07 | 30, 87 and 79 high-frequency spikes respectively |
+| USB capture of the Volt 2 (usbmon, 30 s) | Estimated 9.47% playback packet errors, 84 bursts/s, median 9 packets |
+| Internal sound controller, silence played straight to `hw:0,0` | ~75 excess interrupts/s about a minute before the USB capture |
 | NVIDIA HDMI audio controller, same test | 0 |
 | Fans slowed 5500 → 4300 rpm, GPU power constant | stalls 75 → 90+/s within 20 s |
 | All fans to maximum, GPU power constant | stalls 80 → 0/s in ~70 s |
 | Only the middle fan at maximum | stalls stay at 0 (3 min; 10 min soak in `data/logs`) |
 
-Ruled out (stall rate unchanged): CPU cap 55/70/100, turbo off, uncore clock pinned, governor
-and power profile, thermal throttling of the CPU, split locks, sensor polling, PCM format and
-period, synthetic CPU / memory / disk load, firmware interrupts (SMI rate 0).
+The 8–15 second trials found no immediate change with CPU caps of 55/70/100, turbo off,
+uncore clock pinned, governor or profile changes, reduced CPU throttling, split locks,
+sensor polling, different PCM formats or periods, or synthetic CPU, memory and disk loads.
+SMI rate was zero. Delayed thermal effects remain possible.
+
+### Rechecking the recordings and logs (2026-12-18)
+
+- **USB errors.** The [Linux usbmon text format](https://docs.kernel.org/usb/usbmon.html)
+  shows at most five packet descriptors per transfer. Of 239,990 playback packets, 182,800
+  statuses were visible. Exactly 17,256 showed [`-EXDEV`](https://docs.kernel.org/driver-api/usb/error-codes.html),
+  including 1,928 with a nonzero reported length. Extending the last visible status through
+  each unseen tail gives 22,718 estimated errors. The aggregate transfer error counter stayed
+  at zero. A packet error doesn't tell us exactly how much audio the listener lost.
+- **Feedback timing.** All 114 failed feedback completions fell within ±1 ms of the first
+  failed playback completion of a burst. Only 5,081 of 29,885 successful feedback completions
+  did (17%). The 114 failures came in 38 clusters. Callback timing links the two USB directions
+  but cannot locate the fault in the controller, dock or interface.
+- **Internal audio.** The kernel did log DMA errors. Subtracting expected period interrupts
+  from a controller-wide IRQ count estimates their rate. It cannot match individual events
+  to USB errors. In `03-all-fans-to-max.csv`, that estimate fell from 80/s in the first
+  30 seconds to approximately zero at 120–150 seconds, with mean GPU power 146.9 and 147.5 W
+  respectively. This supports a cooling effect without identifying which part was hot.
+- **Recordings.** The phone spike counts reproduced with the filter below. Spikes alone cannot
+  distinguish speaker crackle from other transients. The original digital monitor recording
+  was unavailable for rechecking.
+
+### Checking the shared USB controller
+
+On the G814JZ the mouse connected directly to port `1-6` and the Volt 2 on `1-1.4.3`
+both use Intel xHCI `0000:00:14.0`. Both devices were active with USB power control
+set to `on`. A delay anywhere from USB scheduling through desktop event handling
+can look like a mouse freeze. The first test is to compare completion times on the bus.
+
+1. Start USB playback. Use the mouse's USB connection. The check excludes Bluetooth.
+2. While the problem is happening, open **Monitor → USB drop check → Compare mouse and
+   audio (30 s)**. After the password prompt, move the mouse continuously in small circles.
+3. In **Last result**, find the mouse's port. Compare the fraction of audio error bursts
+   that started in unusually long mouse intervals with the fraction of normal audio
+   completions in those intervals. Repeat under the same load. A consistent excess during
+   bursts supports a shared timing problem. A single coincidence is weak evidence.
+   A clean run or little movement is inconclusive. If the pointer freezes during regular
+   USB reports, check desktop input processing and rendering latency next.
+
+The check uses one usbmon clock and reads only while requested. It retains timestamps and
+counts in memory, saves no input or audio payload, and never changes the fans or trains
+the learner. It compares active USB audio with mouse-protocol HID interfaces on the same
+bus. Composite receivers may expose extra mouse interfaces. A report gap is at least
+1.75 times the surrounding median interval, with steady reports on both sides. Long
+pauses and the first second of each playback stream are excluded from the comparison.
+This measures callback timing. It cannot tell whether individual mouse events were lost.
+
+From a checkout, list routes without root or run a longer comparison with usbmon loaded.
+
+    python3 -IB service/rog_usb_timing.py --list
+    sudo python3 -IB service/rog_usb_timing.py --seconds 60
 
 ## Fan-speed tuning (2026-11-16, game at 125–146 W GPU)
 
@@ -249,9 +324,11 @@ Stall counter, no root, inaudible (plays silence on the internal speakers' devic
     python3 tools/stall-counter.py 15 "label"          # 15 s, prints stalls per second
     python3 tools/stall-temp-log.py 600 out.csv        # log stalls vs temperatures and fans
 
-USB proof, needs root:
+To check the Volt, the live capture needs root. It prints the path to a private temporary
+file that can contain audio bytes. The saved playback fixture has no audio payload.
 
-    sudo bash root-tests/usb-audio-check.sh            # counts packets the controller skipped
+    sudo bash root-tests/usb-audio-check.sh
+    python3 tools/usbmon-parse.py data/fixtures/usbmon-volt-isoc-out-completions-30s.txt.gz
 
 Click counting in recordings (mono 16-bit 48 kHz WAV, high-passed at 17.5 kHz first):
 
@@ -404,8 +481,10 @@ streamed cleanly and how often it dropped.
 - **Situation (cell):** a GPU-power band and a board-temperature band. The edges are 25, 50, 110
   and 140 W (`learn_gpu_bands_w`) and 55, 65 and 75 °C (`learn_board_bands_c`), so there are at most
   20 cells, named by their lower edges: `0|0` is under 25 W and under 55 °C. A band is left
-  downwards only 5 W or 3 °C below its edge. Cells do not depend on the table rows, so a new
-  auto-tune table keeps what was learned.
+  downwards only 5 W or 3 °C below its edge. A fan table row that starts at a GPU band edge
+  stays active for the same 5 W on the way down. For example, the 50 W row starts at 50 W
+  and releases at 45 W. A custom row starting inside a band follows smoothed power directly.
+  A new auto-tune table keeps what was learned.
 - **Level:** the airflow a cell adds to the table's floors, in points over the three fans together.
   The table stays the minimum. Each 5-point step goes to the fan where it adds the least noise
   (`noise_weights`, the middle fan counts double): a level of 30 on 0/0/0 is 10/10/10, and on
@@ -446,10 +525,24 @@ streamed cleanly and how often it dropped.
   On 2026-12-14 a minute of drops in Balanced (light GPU, board 65 °C, CPU at 85-90 W) still took
   the level from 15 to 225, the last two steps with the fans already full. The same minute now
   leaves 105.
-- **Down:** after one hour (`clean_s`) of clean streaming at its level, a cell above its breaking
-  point steps down by 15. So there is at most one step down per hour.
-- **One drop is not a verdict:** after an isolated drop at a level with clean hours behind it, the
-  breaking point does not move. The level goes up by 30 and is back two clean hours later.
+- **Earlier cooling.** During streaming, Auto watches the next hotter board band at the same
+  GPU load. If the board is within 2 °C of that band and warming by at least 1 °C between
+  the first and last ten-second averages of a 30-second window, Auto can add up to one
+  upward step toward its estimated floor. This requires at least 1.5 weighted incidents at
+  the failed level in that band. One incident is insufficient. The panel shows the temporary
+  addition separately. Extra airflow earns no clean time for the quieter setting.
+- **Quieter recovery.** Normally a cell above its breaking point steps down by 15 after
+  one hour (`clean_s`) of clean streaming. After an isolated boost, each step back to the
+  previous level takes at most 15 clean minutes if that exact level still passes the confidence
+  test including the new incident, using only its own observations. With default settings
+  one incident takes about 25 weighted hours to pass. Further skips there cancel the shortcut.
+  Restarting also restores normal timing. The shortcut never accelerates a probe below the
+  previously tested level.
+- **Simulation checks.** With 40 hours of evidence at level 60 and one isolated incident,
+  requested floors returned to 20/20/20 in about 32 minutes instead of 122, including the
+  ramp. With a simulated six-second fan delay and a known cooling requirement at 55 °C,
+  earlier cooling avoided three missed two-second samples. These are synthetic cases.
+  Actual changes in noise and USB losses still need measurement on the laptop.
 - **Fading:** evidence loses half its weight per 40 hours of streaming in that cell
   (`learn_half_life_h`), or in a hotter cell of the same GPU band, which is held up by this cell's
   breaking point (see Related situations). Otherwise a level inherited from a cool-board situation
@@ -470,18 +563,20 @@ streamed cleanly and how often it dropped.
   It is shown for information and does not move the fans.
 - **Table change:** each cell is converted so that every fan keeps at least its learned floor. Its
   clean time moves with it; drops move to the nearest level with no more airflow.
-- **Full airflow:** a drop with a cell already at its cap means more air is not the cure, so the
-  cell forgets its evidence and steps down hourly again once the drops stop. A drop while only the
-  boosts have the fans at 100 stops the level rising but keeps the evidence: the incident's first
-  drop still counts against the level it started at. Three boosts at full airflow, either way, log
-  "drops persist at full airflow; probably not cooling" once.
+- **Full airflow.** When the learned level reaches its cap there is no higher level to try.
+  Further boosts remain in the history and leave the existing evidence intact. Previous
+  versions erased the entire tally, including failures at lower airflow.
+  When temporary boosts alone bring the fans to 100%, the level stops rising and the first
+  drop still counts against the level it started at. Three boosts at the requested fan limit
+  in one incident log "USB drops persist at the requested fan limit" once per cell. Check the
+  recorded rpm to see whether the fans had time to spin up.
 - Presets, Off, the sensor fallback and the ramp timing work as before. Learned levels apply in
   auto mode whether or not audio is playing.
 
 Until 0.10 the rules were fixed: one drop marked a level as bad, and the level below was tried
-after 8, 16, 32 ... clean hours (`learn_probe_s`, now ignored). Not yet verified on the laptop:
-the new rules passed only the simulated scenarios in `service/test_rog_fand.py`, because drops
-have been too rare since 0.10 to test against. The default numbers are reasoned, not measured.
+after 8, 16, 32 ... clean hours (`learn_probe_s`, now ignored). The December journal shows the
+new rules responding to real drops. The default timing and confidence settings still need
+controlled validation.
 
 The memory is `/var/lib/rog-fand/state.json` (version 3: per cell the level and, for at most 12
 levels, clean seconds and drops; beyond 12 the lightest evidence goes first, a drop weighing as
@@ -495,12 +590,16 @@ Each boost writes one line to the journal with the conditions at that moment
 (`journalctl -u rog-fand | grep "drop conditions"`):
 
 ```
-drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 estimate=15 proven=- evidence=1/0.3h profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3 disk_1m_mbps=640.2/2.8 disk_15m_mbps=91.5/30 board_15m_c=51/56.5 profile_s=612
+drop conditions: cell=0|0 in_cell_s=1240 drops=12 gpu_w=18.2 smoothed_gpu_w=17.5 cpu_w=31 board_c=53.5 cpu_c=61 gpu_c=48 rpm=2100/2300/2000 floors=0/0/0 level=0->30 bad=0 target=10/10/10 estimate=15 proven=- evidence=1/0.3h profile=performance dimm_a_c=52.5 dimm_b_c=54 lan_c=50 ssd1_c=41.9 ssd2_c=43.9 wifi_c=- disk_mbps=nvme0n1:812/3,nvme1n1:0/0 net_mbps=1.2/0.3 disk_1m_mbps=640.2/2.8 disk_15m_mbps=91.5/30 board_15m_c=51/56.5 profile_s=612 window_samples=2 window_s=2 window_skipped=24
 ```
 
 - `in_cell_s`: time in this cell. `drops`: skipped packets in the sample. `rpm`, `floors` and
   `target` are cpu/gpu/mid; `floors` are those in force when the drops happened, `target` the cell's
   new floors.
+- `window_samples` counts pending samples with drops, `window_s` spans the first to the last,
+  and `window_skipped` sums their skipped packets, including the triggering sample. A boost,
+  mode change or resume clears the window. Isolated skips can expire without triggering a
+  boost. Use `usb.totals` in `status.json` for the full per-device counts since startup.
 - `level` is before and after, `bad` the highest level that does not pass. `-` is a missing reading.
 - `estimate` is the cell's breaking point after this drop, `proven` the level that clean hours
   alone show to be safe, `evidence` the recent drops and streaming hours behind both (faded).
@@ -626,9 +725,8 @@ By hand, until restart: `echo -n 2b5a:0021:PLAYBACK_URB_FIXUP | sudo tee
 /sys/module/snd_usb_audio/parameters/quirk_flags`, then reconnect the interface. Keep `-n`: the
 driver does not strip the newline and would reject the flag's name.
 
-Checked on 2026-11-22: the status reading on the G814JZ (Linux 7.3.4 has the flag; the Volt 2 and
-the dock's audio are listed). Everything else is covered by tests against a fake sysfs tree and
-the panel's offscreen self-test. Not yet run for real: a test, Try, Keep on or Turn off.
+On 2026-12-18 the status command reported the flag enabled and persistent for the Volt 2 on
+Linux 7.3.9 and disabled for the dock's audio. This check did not measure the flag's effect.
 
 ## Settings panel
 
@@ -708,7 +806,7 @@ The panel opens on the **Overview**:
   and percent of that fan's full speed) beside its requested floor.
 - **Audio and heat input:** smoothed heat input, USB drops per device and **Learned airflow**: the
   current situation with the points it adds per fan (`Now: <25 W · <55 °C  +10/10/10`), what the
-  evidence says there (`Safe from ~+15 (90% +30) · 2 drops in 14 h`: the breaking point, the level
+  evidence says there (`Estimated floor ~+15 (90% +30) · 2 drops in 14 h`: the breaking point, the level
   proven by clean hours alone, and the recent drops and streaming hours, both fading), when the
   next step down or the next try below the breaking point is due, and up to four other situations
   with airflow added. All in points over the three fans together. A situation that has never
@@ -1063,6 +1161,7 @@ release is offered over it.
 device while on, so the internal speakers cannot play other sound; chart of stalls/s with the board
 sensor temperature), the [USB audio driver fix](#usb-audio-driver-fix-playback_urb_fixup) card, and an
 on-demand "Check USB drops" (root, `pkexec`, runs `root-tests/usb-drop-count.sh`).
+The [mouse and audio timing check](#checking-the-shared-usb-controller) also runs on demand.
 
 How the panel is put together:
 - **One status reader** (`ui/service_watch.py`) reads `/run/rog-fand/status.json` every 2 s for the

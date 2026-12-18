@@ -331,11 +331,42 @@ class Policy:
         self.ramp = Ramp()
         self.settled = None       # the cell of the previous controlled sample
         self.forget_drops()
+        self.reset_trend()
 
     def forget_drops(self):
         """Drop samples not yet acted on (after a suspend they say nothing about now)."""
         self.bad_samples = 0
-        self.drop_times = deque()
+        self.pending_drops = deque()    # (sample time, skipped packets), cleared at each boost
+
+    def reset_trend(self):
+        self.temperatures = deque()
+        self.precool = 0
+
+    def anticipate(self, now, board, level):
+        """Borrow at most one upward step from the next hotter board band.
+
+        Compare ten-second averages at either end of a 30 s window. Require
+        repeated failures at the level behind the hotter band's estimate.
+        A temporary boost or a single failed probe there is insufficient.
+        """
+        samples = self.temperatures
+        if samples and now - samples[-1][0] > 10:
+            samples.clear()
+        samples.append((now, board))
+        while now - samples[0][0] > 30:
+            samples.popleft()
+        edge = span(self.board_band, self.cfg["learn_board_bands_c"])[1]
+        if edge is None or not 0 < edge - board <= 2 or now - samples[0][0] < 25:
+            return 0
+        key = f"{self.gpu_band:g}|{edge:g}"
+        point = self.memory.repeated_failure_floor(key)
+        if point <= level:
+            return 0
+        first = [v for t, v in samples if now - t >= 20]
+        last = [v for t, v in samples if now - t <= 10]
+        if min(len(first), len(last)) < 2 or sum(last) / len(last) - sum(first) / len(first) < 1:
+            return 0
+        return min(point - level, self.cfg["learn_up_step"])
 
     @property
     def margins(self):
@@ -361,7 +392,7 @@ class Policy:
                  for key, c in memory.dump()["cells"].items()}
         return dict(cell=self.cell, gpu_band=span(self.gpu_band, cfg["learn_gpu_bands_w"]),
                     board_band=span(self.board_band, cfg["learn_board_bands_c"]),
-                    level=level, bad=bad(acting["estimate"]),
+                    level=level, precool=self.precool, bad=bad(acting["estimate"]),
                     added=[a - b for a, b in zip(floors, self.row["floors"])],
                     clean_s=round(memory.cells.get(self.cell, blank_cell())["clean_s"]),
                     held=0 < level <= acting["estimate"], next_down_s=wait and round(wait),
@@ -372,7 +403,7 @@ class Policy:
                     cells=cells)
 
     def step(self, now, gpu, cpu, *, active=False, traffic=False, drops=0, degraded=False,
-             mode="auto", controlled=True, board=None):
+             mode="auto", controlled=True, board=None, reliable=True):
         cfg = self.cfg
         dt = 0 if self.last is None else max(0, now - self.last)
         self.last = now
@@ -383,37 +414,54 @@ class Policy:
             self.reset_control()
             return ZERO, None
 
-        row = self.row = row_for(cfg["table"], self.gpu or 0)
         # A missing reading keeps the last band; learning then waits (see `learn`).
         if self.gpu is not None:
             self.gpu_band = band(self.gpu, cfg["learn_gpu_bands_w"], self.gpu_band, GPU_BAND_HYST_W)
+        # At a shared threshold, hold the row for as long as we hold its band.
+        # Otherwise 49 W can teach the 50 W cell about a 0/0/0 baseline.
+        # Auto-tuned thresholds inside a band still follow smoothed watts.
+        row = row_for(cfg["table"], self.gpu or 0)
+        if self.gpu is not None and self.gpu < self.gpu_band:
+            held = row_for(cfg["table"], self.gpu_band)
+            if held["min_gpu_w"] == self.gpu_band:
+                row = held
+        self.row = row
         if board is not None:
             self.board_band = band(board, cfg["learn_board_bands_c"], self.board_band, BOARD_BAND_HYST_C)
         key = f"{self.gpu_band:g}|{self.board_band:g}"
         if key != self.cell or self.cell_since is None:
             self.cell, self.cell_since = key, now
+            self.reset_trend()
         auto = mode == "auto"
-        learn = auto and gpu is not None and board is not None and not degraded
+        learn = auto and gpu is not None and board is not None and not degraded and reliable
         # The user picking another mode is a decision, not a load dip: no hold before stepping down.
         mode_changed = self.mode is not None and mode != self.mode
         self.mode = mode
+        if mode_changed:
+            self.forget_drops()
         bad = bool(active and drops and auto)
         self.bad_samples = self.bad_samples + 1 if bad else 0
         if drops:
             self.last_drop = now
+            self.memory.cancel_recovery(key)
         if bad:
-            self.drop_times.append(now)
-        while self.drop_times and now - self.drop_times[0] > cfg["rate_boost_window_s"]:
-            self.drop_times.popleft()
+            self.pending_drops.append((now, drops))
+        while self.pending_drops and now - self.pending_drops[0][0] > cfg["rate_boost_window_s"]:
+            self.pending_drops.popleft()
         # Two drop samples in a row, or one large burst (real stalls skip hundreds of packets), or
         # several separate small ones within minutes: an audible dropout can be 1 ms (about 8
         # packets), so a level where they keep coming is not clean, however short each one is.
         boosted = (self.bad_samples >= 2 or (bad and drops >= cfg["quick_boost_drops"])
-                   or len(self.drop_times) >= cfg["rate_boost_samples"])
+                   or len(self.pending_drops) >= cfg["rate_boost_samples"])
         weights, cap = cfg["noise_weights"], cfg["learn_cap"]
         level = self.memory.level(key) if gpu is not None else 0
+        if learn and active and traffic:
+            headroom = max(0, cap_level(row["floors"], cap) - level)
+            self.precool = min(headroom, self.anticipate(now, board, level))
+        else:
+            self.reset_trend()
         # The table stays the minimum: learned airflow is only ever added to the row.
-        learned = spread(row["floors"], level, weights, cap)
+        learned = spread(row["floors"], level + self.precool, weights, cap)
         event = None
         if boosted:
             # Boosts of one incident: each adds BOOST again, so the airflow climbs fast while the
@@ -421,7 +469,6 @@ class Policy:
             fresh = self.boost_at is None or now - self.boost_at >= INCIDENT_S
             self.streak = 1 if fresh else self.streak + 1
             self.boost_at = now
-            self.forget_drops()
             event = "USB drop boost"
             if learn:
                 # Airflow above the row, in level points; a boost or a preset may have left more.
@@ -431,14 +478,18 @@ class Policy:
             estimate = self.memory.acting(key)
             self.last_boost = dict(
                 cell=key, in_cell_s=now - self.cell_since, drops=drops, smoothed_gpu_w=self.gpu,
+                window_samples=len(self.pending_drops), window_s=now - self.pending_drops[0][0],
+                window_skipped=sum(count for _, count in self.pending_drops),
                 floors=self.ramp.floors, level=(level, after), estimate=estimate,
                 bad=estimate["estimate"] - cfg["learn_down_step"] if estimate["estimate"] else None,
                 target=spread(row["floors"], after, weights, cap))
-        elif (learn and active and traffic and now - self.last_drop >= DROP_SHADOW_S and key == self.settled
+            self.forget_drops()
+        elif (learn and active and traffic and not self.precool and now - self.last_drop >= DROP_SHADOW_S
+              and key == self.settled
               # Leftover airflow from a boost, a preset or a hotter cell proves nothing about this level.
-              and all(abs(have - want) <= 5 for have, want in zip(self.ramp.floors, learned))):
+              and all(abs(have - want) < 5 for have, want in zip(self.ramp.floors, learned))):
             self.memory.clean(key, min(dt, 10))
-        self.settled = key
+        self.settled = key if learn and not self.precool else None
 
         if auto:
             # A boost adds 10/10/20 to the previous baseline; the level learned from it applies next.
@@ -504,7 +555,9 @@ def drop_report(values, board, info, rates=None, history=None):
     history = history or {}
     fields.update(disk_1m_mbps=history.get("disk_1m_mbps", (None, None)),
                   disk_15m_mbps=history.get("disk_15m_mbps", (None, None)),
-                  board_15m_c=history.get("board_15m_c"), profile_s=history.get("profile_s"))
+                  board_15m_c=history.get("board_15m_c"), profile_s=history.get("profile_s"),
+                  window_samples=info["window_samples"], window_s=info["window_s"],
+                  window_skipped=info["window_skipped"])
     return "drop conditions: " + " ".join(f"{k}={show(v)}" for k, v in fields.items())
 
 
@@ -901,6 +954,7 @@ class Service:
         held, self.gaps = self.gaps, Gaps()
         self.gaps.last_profile = held.last_profile
         self.policy.forget_drops()
+        self.policy.reset_trend()
         self.sensors.resume()
         self.io_rates.previous = None
         self.history = History()       # the clock stood still: older samples would look recent
@@ -960,6 +1014,8 @@ class Service:
         floors, boost = self.policy.step(
             now, gpu, values["cpu_w"], active=usb["audio_active"] and not quiet,
             traffic=bool(usb["devices"]),
+            reliable=("fan control" not in self.faults.failing and not self.needs_recovery
+                      and all(values.get(k) is not None for k in ESSENTIAL)),
             # Skips in a stream's first second are start-up artefacts, not chipset stalls.
             drops=0 if quiet else sum(d["skipped"] - d.get("warmup_skipped", 0) for d in usb["devices"]),
             degraded=degraded, mode=self.mode, controlled=controlled, board=values.get("board_c"))

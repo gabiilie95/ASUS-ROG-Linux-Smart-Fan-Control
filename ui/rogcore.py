@@ -44,7 +44,7 @@ PRESETS = {
                {1: _CPU_ORIG, 2: _GPU_RAMP, 3: _MID_MAX}),
     "mid-max": ("fans-mid-max.sh", "Middle fan full only",
                 {1: _CPU_ORIG, 2: _GPU_ORIG, 3: _MID_MAX}),
-    "max": ("fans-max.sh", "All three full from 70 C; always clean, loudest",
+    "max": ("fans-max.sh", "All three full from 70 C, loudest setting",
             {1: _CPU_MAX, 2: _GPU_MAX, 3: _MID_MAX}),
 }
 FAN_NAMES = {1: "cpu", 2: "gpu", 3: "mid"}
@@ -59,6 +59,7 @@ if INSTALLED:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     PRESET_FILE = str(config_home / "rog-settings-panel" / "custom-presets.json")
 UPDATER = FAND_PROGRAM.parent / "rog_update.py"                 # this copy's update helper
+USB_TIMING = str(FAND_PROGRAM.parent / "rog_usb_timing.py")
 UPDATER_INSTALLED = Path("/usr/local/lib/rog-fand/rog_update.py")  # the root-owned copy pkexec runs
 MAX_PRESETS = 20
 NAME_RE = re.compile(r"[A-Za-z0-9 _-]{1,32}")
@@ -346,6 +347,9 @@ def build_action(name, body):
     if name == "usb-drop-check":
         return ["pkexec", BASH, USB_DROP, "10"], 90, root_script(USB_DROP) + (
             " Percent and counts are estimates (usbmon's text interface shows only the first 5 packets of each URB).")
+    if name == "usb-timing":
+        return ["pkexec", PYTHON, "-IB", USB_TIMING, "--seconds", "30"], 120, root_script(
+            USB_TIMING, str(FAND_PROGRAM.parent / "rog_sensors.py"))
     raise ValueError("unknown action")
 
 
@@ -529,6 +533,7 @@ def validate_fand_sample(s):
                 if entry.get(key) is not None and entry[key] < 0:
                     raise ValueError("Invalid learned airflow")
         points(learning["level"])
+        points(learning.get("precool"), True)
         points(learning.get("bad"), True)
         points(learning.get("inherited"), True)
         evidence(learning)

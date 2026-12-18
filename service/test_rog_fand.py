@@ -31,6 +31,34 @@ HOT = 80
 
 
 class PolicyTest(unittest.TestCase):
+    def test_falling_power_keeps_the_row_of_the_held_band(self):
+        # Dec 15: the 50|55 cell was still active at 49.2 W, but the ramp
+        # had already reached 0/0/4 when the Volt started dropping packets.
+        p = fand.Policy(DEFAULTS)
+        for t in range(0, 322, 2):
+            floors, event = p.step(t, 52 if t < 200 else 49.15, 11, board=63,
+                                   active=True, traffic=True, drops=43 if t >= 318 else 0)
+        self.assertAlmostEqual(p.gpu, 49.2, places=1)
+        self.assertEqual(p.cell, "50|55")
+        self.assertEqual(p.last_boost["floors"], (35, 40, 70))
+        self.assertEqual(p.last_boost["target"], (55, 50, 70))
+        self.assertEqual((floors, event), ((45, 50, 90), "USB drop boost"))
+
+    def test_table_and_band_release_together_without_moving_custom_thresholds(self):
+        cfg = dict(CFG, fall_s=0.01, rise_s=0.01)
+        for edge, lower in [(50, 0), (110, 50), (140, 110)]:
+            p = fand.Policy(cfg)
+            p.step(0, edge, 10)
+            p.step(2, edge - 4.9, 10)
+            self.assertEqual((p.gpu_band, p.row["min_gpu_w"]), (edge, edge))
+            p.step(4, edge - 5, 10)
+            self.assertEqual(p.row["min_gpu_w"], lower)
+        # A custom threshold inside a learning band still uses actual smoothed watts.
+        p = fand.Policy(dict(cfg, table=[cfg["table"][0], dict(min_gpu_w=72, floors=[40, 50, 70])]))
+        for t, watts, row in [(0, 73, 72), (2, 71, 0), (4, 72, 72)]:
+            p.step(t, watts, 10)
+            self.assertEqual(p.row["min_gpu_w"], row)
+
     def test_table_edges(self):
         for watts, expected in [(0, (0, 0, 0)), (49.99, (0, 0, 0)), (50, (35, 40, 70)),
                                 (109.99, (35, 40, 70)), (110, (60, 60, 75)),
@@ -81,11 +109,11 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(cell["level"], 90, "so the level stops: more would add nothing now, and stay loud after")
         self.assertEqual(cell["tally"], {0: [0, 1]}, "the incident's first drop still counts")
         self.assertEqual(p.memory.estimate("50|55")["estimate"], 15)
-        full = [n for n in p.memory.notes if "drops persist at full airflow" in n]
+        full = [n for n in p.memory.notes if "drops persist at the requested fan limit" in n]
         self.assertEqual(len(full), 1, "logged once")
         self.assertEqual(p.memory.wait("50|55"), CFG["clean_s"], "so it steps down after a clean hour")
 
-    def test_drops_with_the_learned_level_at_full_airflow_are_no_evidence(self):
+    def test_drops_at_full_airflow_preserve_the_history_below_it(self):
         memory = fand.Memory(CFG)
         memory.cells["50|55"] = fand.blank_cell(level=155)    # 35/40/70 saturates 155 points up
         memory.cells["50|55"]["tally"] = {30: [0, 1]}
@@ -94,9 +122,9 @@ class PolicyTest(unittest.TestCase):
             floors, _ = p.step(t, 80, 10, active=True, traffic=True, drops=5, board=60)
         cell = memory.cells["50|55"]
         self.assertEqual(floors, (100, 100, 100))
-        self.assertEqual((cell["level"], cell["tally"]), (155, {}),
-                         "more air is not the cure here, so no level is known to be bad")
-        self.assertEqual(memory.estimate("50|55")["estimate"], 0, "and the hourly steps down can begin")
+        self.assertEqual((cell["level"], cell["tally"]), (155, {30: [0, 1]}))
+        self.assertEqual(memory.estimate("50|55")["estimate"], 45)
+        self.assertEqual(memory.wait("50|55"), 3600, "hourly steps can still start")
 
     def test_step_down_requires_clean_active_time_in_the_same_cell(self):
         memory = fand.Memory(CFG)
@@ -586,7 +614,8 @@ class LifecycleTest(unittest.TestCase):
                       "cpu_c=55 gpu_c=60 rpm=3000/3100/4000 floors=35/40/70 level=0->30 bad=0 "
                       "target=55/50/70 estimate=15 proven=- evidence=1/0h profile=performance dimm_a_c=", report[0])
         self.assertRegex(report[0], r" wifi_c=\S+ disk_mbps=\S+ net_mbps=\S+/\S+ disk_1m_mbps=\S+/\S+ "
-                                    r"disk_15m_mbps=\S+/\S+ board_15m_c=\S+ profile_s=\S+$")
+                                    r"disk_15m_mbps=\S+/\S+ board_15m_c=\S+ profile_s=\S+ "
+                                    r"window_samples=2 window_s=\S+ window_skipped=4$")
         self.assertEqual(report[0].count("\n"), 0)
         self.assertFalse(self.actuator.receipt.exists())
         self.assertEqual(self.command.call_args_list[-4].args[0][-1],
@@ -1091,7 +1120,8 @@ class LearningTest(unittest.TestCase):
         p = fand.Policy(cfg, memory)
         t, _ = self.run_clean(p, 0, 110)
         self.assertEqual(cell_of(memory), (45, 30))
-        t, _ = self.run_clean(p, t, 110)
+        # The full 5-point ramp down is excluded from the new level's clean time.
+        t, _ = self.run_clean(p, t, 150)
         self.assertEqual(cell_of(memory), (30, 30))
         self.assertTrue(p.learning(t)["held"])
         self.assertEqual(p.learning(t)["bad"], 15)
@@ -1413,11 +1443,13 @@ class LearningTest(unittest.TestCase):
             "target=10/10/10 estimate=15 proven=- evidence=1/0h profile=performance "
             "dimm_a_c=52.5 dimm_b_c=- lan_c=- ssd1_c=41.9 ssd2_c=- wifi_c=- "
             "disk_mbps=nvme0n1:812/3,nvme1n1:0/- net_mbps=1.2/0.3 "
-            "disk_1m_mbps=0/2.5 disk_15m_mbps=91.5/30 board_15m_c=51/56.5 profile_s=612.3")
+            "disk_1m_mbps=0/2.5 disk_15m_mbps=91.5/30 board_15m_c=51/56.5 profile_s=612.3 "
+            "window_samples=2 window_s=2 window_skipped=24")
         report = fand.drop_report({}, {}, p.last_boost)
         self.assertIn("profile=- ", report)
         self.assertTrue(report.endswith(" disk_mbps=- net_mbps=-/- disk_1m_mbps=-/- disk_15m_mbps=-/- "
-                                        "board_15m_c=- profile_s=-"), "no I/O reading yet")
+                                        "board_15m_c=- profile_s=- window_samples=2 window_s=2 window_skipped=24"),
+                        "no I/O reading yet")
         # Still one "key=value" per space-separated field.
         self.assertTrue(all("=" in field for field in report.removeprefix("drop conditions: ").split(" ")))
 
@@ -1451,7 +1483,7 @@ class LearningTest(unittest.TestCase):
         # five hours later and then holds one step above it.
         log = []
         boosts, dropped = self.plant(p, 9600, 86400, log=log)
-        self.assertEqual((boosts, [round(t / 3600, 1) for t in log]), (2, [3.1, 7.8]))
+        self.assertEqual((boosts, [round(t / 3600, 1) for t in log]), (2, [3.1, 7.9]))
         self.assertLessEqual(dropped, 4)
         self.assertEqual(cell_of(p.memory), (120, 120), "one step above the level that dropped")
         estimate = p.memory.estimate("0|0")
@@ -1480,6 +1512,75 @@ class LearningTest(unittest.TestCase):
         self.assertEqual((heavy.cell, floors), ("140|75", (80, 80, 80)))
         self.assertEqual(cell_of(heavy.memory, "140|75"), (0, 0))
 
+    def test_precooling_uses_a_rising_board_and_repeated_failures_in_the_next_band(self):
+        def approach(failures, *, active=True, rise=True, gap=False):
+            p = fand.Policy(DEFAULTS)
+            p.memory.cells["25|55"] = fand.blank_cell(level=90, tally={45: [0, failures]})
+            for t in range(0, 32, 2):
+                board = 51 + t / 10 if rise else 54
+                p.step(t, 35, 12, board=board, active=active, traffic=active, reliable=not (gap and t == 20))
+            return p
+        for p in (approach(1), approach(2, active=False), approach(2, rise=False), approach(2, gap=True)):
+            self.assertEqual((p.precool, p.ramp.floors), (0, fand.ZERO))
+        p = approach(2)
+        self.assertEqual((p.cell, p.learning(30)["precool"], p.ramp.floors), ("25|0", 30, (10, 10, 10)))
+        self.assertEqual(p.memory.level("25|0"), 0, "nothing permanently learned from the forecast")
+        clean = p.memory.cells["25|0"]["clean_s"]
+        for t in range(32, 70, 2):
+            p.step(t, 35, 12, board=54, active=True, traffic=True)
+        self.assertEqual(p.precool, 0, "the predicted rise did not materialize")
+        self.assertEqual(p.memory.cells["25|0"]["clean_s"], clean, "the extra airflow is not evidence")
+        for t in range(70, 200, 2):
+            p.step(t, 35, 12, board=54, active=True, traffic=True)
+        self.assertEqual(p.ramp.floors, fand.ZERO)
+        self.assertGreater(p.memory.cells["25|0"]["clean_s"], clean)
+
+    def test_learned_head_start_can_cover_fan_spin_up(self):
+        # Synthetic plant: a 6 s delay between requesting airflow and getting it.
+        # Level 15 is needed from 55 C. A cold start reaches it only after crossing.
+        for failures, expected in [(1, 3), (2, 0)]:
+            p = fand.Policy(DEFAULTS)
+            p.memory.cells["25|55"] = fand.blank_cell(level=15, tally={0: [0, failures]})
+            requests = []
+            missed = 0
+            for t in range(0, 62, 2):
+                temp = 51 + t / 10
+                loss = temp >= 55 and requests[-3] < 15
+                missed += loss
+                floors, _ = p.step(t, 35, 12, board=temp, active=True, traffic=True, drops=9 if loss else 0)
+                requests.append(sum(floors))
+            self.assertEqual(missed, expected)
+
+    def test_return_to_a_quieter_level_needs_direct_evidence_and_an_isolated_boost(self):
+        def boosted(hours):
+            p = fand.Policy(DEFAULTS)
+            p.memory.cells["0|0"] = fand.blank_cell(tally={0: [hours * 3600, 0]})
+            self.run_clean(p, 0, 4, drops=8)
+            return p
+        p = boosted(26)
+        self.assertEqual(p.learning(4)["next_down_s"], 900)
+        self.run_clean(p, 4, 1000)
+        self.assertEqual(p.memory.level("0|0"), 15)
+        self.run_clean(p, 1004, 1000)
+        self.assertEqual(p.memory.level("0|0"), 0)
+        self.assertEqual(boosted(24).memory.wait("0|0"), 3600, "24 prior hours must not qualify")
+        for seconds in (2, 4):
+            p = boosted(40)
+            self.run_clean(p, 4, seconds, drops=8)
+            self.assertEqual(p.memory.wait("0|0"), 3600, "even one more bad sample cancels fast recovery")
+
+    def test_no_clean_credit_during_a_ramp_or_unreliable_control(self):
+        p = fand.Policy(DEFAULTS)
+        p.step(0, 15, 12, board=50, active=True, traffic=True)
+        p.ramp.floors = (5, 5, 5)
+        p.step(2, 15, 12, board=50, active=True, traffic=True)
+        p.ramp.floors = fand.ZERO
+        p.step(4, 15, 12, board=50, active=True, traffic=True, reliable=False)
+        self.assertFalse(p.memory.cells)
+        _, event = p.step(6, 15, 12, board=50, active=True, traffic=True, reliable=False, drops=300)
+        self.assertEqual(event, "USB drop boost")
+        self.assertFalse(p.memory.cells, "keep the emergency response without training on unreliable inputs")
+
     def test_scenario_isolated_drop_after_many_clean_hours(self):
         hour = 3600
         p = fand.Policy(self.ONE_ROW)
@@ -1487,7 +1588,7 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(self.plant(p, 40 * hour, 4, limit=999)[0], 1)
         self.assertEqual(cell_of(p.memory), (30, 0), "up at once, but one drop in 40 h does not make level 0 bad")
         self.assertEqual(self.plant(p, 40 * hour + 4, 2 * hour + 300, limit=0, step=10), (0, 0))
-        self.assertEqual((cell_of(p.memory), p.ramp.floors), ((0, 0), (0, 0, 0)), "back in two hours: 30 -> 15 -> 0")
+        self.assertEqual((cell_of(p.memory), p.ramp.floors), ((0, 0), (0, 0, 0)), "back at the proven baseline")
         # The same at a learned level: the cell holds 120 above a 105 that dropped twice.
         p = fand.Policy(self.ONE_ROW)
         self.plant(p, 0, 30 * hour, step=10)
@@ -1498,7 +1599,7 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(cell_of(p.memory), (120, 120))
 
     def test_scenario_a_bad_level_is_retried_less_and_less_often(self):
-        # 105 points always drop. It is tried at 3 h (first time down), 4.7 h later, then about every
+        # 105 points always drop. It is tried at 3 h (first time down), 4.8 h later, then about every
         # 42 h: each failure adds a drop, and what is left of them must fade to under one before the
         # next try. Fading also bounds the wait at about one half-life, a fifth of the target drop rate.
         hour = 3600
@@ -1507,7 +1608,7 @@ class LearningTest(unittest.TestCase):
         boosts, _ = self.plant(p, 0, 200 * hour, step=10, log=log)
         tries = [t for t in log if t > 600]
         self.assertEqual(len(tries), 6)
-        for at, expected in zip(tries, (3.0, 7.8, 50.2, 92.6, 135.1, 177.5)):
+        for at, expected in zip(tries, (3.1, 7.9, 50.4, 92.9, 135.3, 177.8)):
             self.assertAlmostEqual(at / hour, expected, delta=0.1)
         self.assertEqual(boosts, 3 + len(tries), "each try costs one boost")
         gaps = [(b - a) / hour for a, b in zip(tries, tries[1:])]
@@ -1535,7 +1636,7 @@ class LearningTest(unittest.TestCase):
         log = []
         boosts, _ = self.plant(p, t, 30 * hour, limit=40, step=10, log=log)
         self.assertEqual(len(log), 2)
-        for at, expected in zip(log, (37.7, 42.4)):
+        for at, expected in zip(log, (37.9, 42.7)):
             self.assertAlmostEqual(at / hour - 60, expected, delta=0.1)
         self.assertEqual(cell_of(p.memory), (45, 45))
 
@@ -1889,6 +1990,38 @@ class IncidentPaceTest(unittest.TestCase):
     """2026-12-04: four drop bursts in 12 s on a Balanced desktop took the level from 0 to 210
     (the cap) before the fans had spun up, then the drops stopped by themselves. Coming back down
     at 15 points per clean hour meant about 14 hours of loud fans in that situation."""
+
+    def test_fan_limit_warning_counts_only_requests_in_one_incident(self):
+        m = fand.Memory(DEFAULTS)
+        m.cells["140|75"] = fand.blank_cell(level=60)
+        for t in (0, 150, 300):
+            m.rise("140|75", t, 60, in_force=60)
+        for t in (302, 304, 306):
+            m.rise("140|75", t, 60, in_force=30)
+        self.assertEqual(m.notes, [], "separate incidents and a ramp are not sustained at the limit")
+        for t in (308, 310, 312):
+            m.rise("140|75", t, 60, in_force=60)
+        self.assertEqual(m.notes, ["learned 140|75: USB drops persist at the requested fan limit"])
+
+    def test_drop_report_counts_pending_samples_once(self):
+        p = fand.Policy(DEFAULTS)
+        def step(t, drops=0, mode="auto"):
+            return p.step(t, 40, 10, active=True, traffic=True, board=62, drops=drops, mode=mode)[1]
+        def window():
+            return tuple(p.last_boost[k] for k in ("drops", "window_samples", "window_s", "window_skipped"))
+        for t, count in [(0, 11), (2, 0), (302, 8), (304, 0), (320, 9), (322, 0)]:
+            self.assertIsNone(step(t, count))
+        self.assertEqual(step(330, 7), "USB drop boost")
+        self.assertEqual(window(), (7, 3, 28, 24), "the first sample expired")
+        self.assertEqual(step(332, 201), "USB drop boost")
+        self.assertEqual(window(), (201, 1, 0, 201), "the previous boost consumed its window")
+        step(334, 40)
+        step(336, mode="preset:light")
+        step(338, 8)
+        step(340)
+        self.assertIsNone(step(342, 9), "a preset interrupts the auto window")
+        self.assertEqual(step(344, 10), "USB drop boost")
+        self.assertEqual(window(), (10, 3, 6, 27))
 
     def test_a_short_incident_is_answered_by_the_boost_not_the_learned_level(self):
         p = fand.Policy(DEFAULTS)

@@ -20,6 +20,9 @@ INCIDENT_S = 120
 # its cap the level stops rising: more learned airflow would add nothing now and only keep the fans
 # loud afterwards (2026-12-14: 15 -> 225 in one minute, the last two steps with the fans already full).
 RISE_PACE_S = 15
+# After an isolated boost, return one step per 15 clean minutes only while
+# the pre-boost level still passes on this cell's own observations.
+RECOVERY_STEP_S = 900
 MAX_LEVEL = 300         # three fans at 100
 PRIOR_DROPS = 0.5       # every level starts as if it had seen half a drop in learn_prior_h hours
 MAX_TALLY = 12          # levels with evidence kept per cell
@@ -349,15 +352,41 @@ class Memory:
         found, floor = self.estimate(key), self.floor(key)
         return dict(found, estimate=floor, proven=None if (found["proven"] or 0) < floor else found["proven"])
 
+    def repeated_failure_floor(self, key):
+        """Only the cell's own breaking point, supported by multiple incidents."""
+        point = self.estimate(key)["estimate"]
+        if not point:
+            return 0
+        failed = point - self.cfg["learn_down_step"]
+        return point if self.cells[key]["tally"].get(failed, (0, 0))[1] >= 1.5 else 0
+
+    def cancel_recovery(self, key):
+        """Any new skip in the cell ends its faster return, even below the boost threshold."""
+        self.recent.get(key, {}).pop("return_to", None)
+
+    def recovery_time(self, key):
+        """Shorten the wait only on the way back to a well-tested level.
+
+        No prior hours, pooling across levels, or borrowing from neighbours.
+        Recheck after fading, and never accelerate a probe below that level.
+        The shortcut is deliberately lost on restart or a second boost.
+        """
+        normal = self.cfg["clean_s"]
+        previous = self.recent.get(key, {}).get("return_to")
+        if previous is None or self.level(key) - self.cfg["learn_down_step"] < previous:
+            return normal
+        seconds, drops = self.cells[key]["tally"].get(previous, (0, 0))
+        return min(normal, RECOVERY_STEP_S) if self.safe(drops, seconds, 0) else normal
+
     def wait(self, key):
         """Clean streaming seconds until the next step down (None: nothing of its own to step down).
-        Above the breaking point that is the rest of clean_s; held at it, the time the evidence
+        Above the breaking point that is the remaining recovery time. When held, the time the evidence
         against the level below needs to fade (found by bisection, as if no more drops come)."""
         level = self.level(key)
         if level <= self.inherited(key):
             return None
         c = self.cells[key]
-        rest = max(0, self.cfg["clean_s"] - c["clean_s"])
+        rest = max(0, self.recovery_time(key) - c["clean_s"])
         if level > self.floor(key):
             return rest
         cached = self.cache.setdefault(key, {})
@@ -386,17 +415,18 @@ class Memory:
         paced = recent.get("rise_at") is not None and now - recent["rise_at"] < RISE_PACE_S
         # The fans are already at full: the learned level is, or a boost has added the rest.
         full = old >= cap or (in_force is not None and in_force >= cap)
-        if full:
+        # Count requests at the limit within this incident. A full learned
+        # target can still be ramping up. Neither tells us what caused the loss.
+        if since >= INCIDENT_S:
+            recent["at_cap"] = 0
+        if (old if in_force is None else in_force) >= cap:
             recent["at_cap"] += 1
             if recent["at_cap"] == 3:
-                self.notes.append(f"learned {key}: drops persist at full airflow; probably not cooling")
-        if old >= cap:
-            # Drops even at full airflow say more air is not the cure here, so no level is known to
-            # be bad: forget the evidence and let the hourly steps down bring the fans back once
-            # drops stop, instead of holding them at the cap until it fades. (With only the boost
-            # at full, the incident's first drop still counts against the level it started at.)
-            c["tally"] = {}
-        elif since >= INCIDENT_S:
+                self.notes.append(f"learned {key}: USB drops persist at the requested fan limit")
+        # A saturated controller cannot try more airflow. Keep the history
+        # below the limit, without learning an impossible level above it.
+        recent["return_to"] = old if not (again or full) and in_force == old else None
+        if not full and since >= INCIDENT_S:
             # The ramp may not have reached the level yet: the drop belongs to the lower airflow.
             # Further boosts of the same incident raise the level but are not new evidence: the
             # stall was already under way, whatever airflow has been asked for since.
@@ -441,13 +471,16 @@ class Memory:
             self.prune(c, key)
             for k in cooler:
                 self.prune(self.cells[k], k)
-        if c["clean_s"] < cfg["clean_s"] or level <= self.floor(key):
+        if c["clean_s"] < self.recovery_time(key) or level <= self.floor(key):
             return
         new = max(self.floor(key), level - cfg["learn_down_step"])
         why = (f"clean {c['clean_s'] / 60:.0f} min" if c["clean_s"] < 2 * cfg["clean_s"]
                else f"retry after {c['clean_s'] / 3600:.0f} h clean")
         c.update(level=new, clean_s=0)
-        self.recent.get(key, {})["at_cap"] = 0
+        recent = self.recent.get(key, {})
+        if new <= (recent.get("return_to") or 0):
+            self.cancel_recovery(key)
+        recent["at_cap"] = 0
         self.cache.clear()
         self.urgent = True
         self.notes.append(f"learned {key}: level {level} -> {new} ({why})")

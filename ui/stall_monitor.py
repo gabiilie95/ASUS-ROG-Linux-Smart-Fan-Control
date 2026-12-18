@@ -1,5 +1,5 @@
 """The Monitor tab's live stall monitor: plays silence on the internal sound device with aplay and
-charts the extra interrupts per second (chipset stalls) with the board temperature.
+charts the extra interrupts per second with the board temperature.
 
 While it runs the internal speakers cannot play other sound, so aplay must never outlive the panel:
 it is started so that it gets SIGTERM if the panel dies (commands.with_parent).
@@ -101,7 +101,7 @@ class StallMonitor(QGroupBox):
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.tick)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("<b>Chipset stalls per second (same events that drop USB audio packets; 0 = clean)</b>"))
+        lay.addWidget(QLabel("<b>Estimated internal audio stalls/s</b> · Check USB drops separately"))
         row = QHBoxLayout()
         self.button = QPushButton("Start monitor")
         self.button.setCheckable(True)

@@ -49,7 +49,12 @@ for line in open(path, errors="replace"):
         _, ts, typ, addr = p[0], int(p[1]), p[2], p[3]
         _, bus, dev, ep = addr.split(":")
         nd = int(p[5])
+        # Match the service. Stream shutdown can mark every descriptor -18.
+        if nd <= 0 or p[4].split(":")[0] != "0":
+            continue
         st = [int(x.split(":")[0]) for x in p[6:6 + min(nd, 5)]]
+        if len(st) != min(nd, 5):
+            continue
     except Exception:
         continue
     key = (int(bus), int(dev))
@@ -65,7 +70,7 @@ for line in open(path, errors="replace"):
     s["skipped"] += est
     if est:
         # completions within 1.5 ms of the previous skipped one belong to the same stall
-        if s["last_bad_ts"] is None or ts - s["last_bad_ts"] > 1500:
+        if s["last_bad_ts"] is None or (ts - s["last_bad_ts"]) % 4_096_000_000 > 1500:
             s["events"] += 1
         s["last_bad_ts"] = ts
 if not stats:

@@ -10,7 +10,7 @@ usb_audio_conf=/etc/modprobe.d/rog-fand-usb-audio.conf   # written only by the p
 launcher=/usr/local/share/applications/rog-panel-qt.desktop
 # Everything that is installed. rog_update.py reads these two lists from a release's install.sh to
 # check the download before anything is touched: keep them as plain NAME=( ... ) assignments.
-service_files=(rog_fand.py rog_learn.py rog_sensors.py rog_update.py rog_usbaudio.py config.example.json)
+service_files=(rog_fand.py rog_learn.py rog_sensors.py rog_update.py rog_usbaudio.py rog_usb_timing.py config.example.json)
 panel_files=(ui/{rog-panel-qt,rogcore,fan_auto,fan_calibration,fan_tray,panel_settings,sensor_scan,charts,calibration_card,usb_fix}.py
              ui/{commands,curve_editor,mode_loan,service_watch,stall_monitor}.py
              tools/{fan-calibrate,fan_analysis,stall-counter,autotune,gpuload,ioload,noise_meter}.py tools/loadgen.c

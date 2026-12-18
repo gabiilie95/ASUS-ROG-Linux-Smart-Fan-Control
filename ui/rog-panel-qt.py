@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 GOOD = QColor("#2e9e4f")
 FAN_ACTIONS = ("fan-curve", "fan-preset", "stall-test")      # what a calibration run must not be crossed by
-PASSWORD_ACTIONS = ("cpu-cap", "cpu-undo", "usb-drop-check")  # each opens a password dialog
+PASSWORD_ACTIONS = ("cpu-cap", "cpu-undo", "usb-drop-check", "usb-timing")
 
 
 def na(v):
@@ -366,8 +366,13 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self.usb_btn = self.add_action_button("Check USB drops (10 s, asks for password)", self.on_usb_check)
         row.addWidget(self.usb_btn)
+        self.timing_btn = self.add_action_button("Compare mouse and audio (30 s)", lambda: self.act_many([
+            ("usb-timing", {}, "USB timing check · keep audio playing and move the USB mouse for 30 s")]))
+        row.addWidget(self.timing_btn)
         row.addStretch(1)
         ul.addLayout(row)
+        ul.addWidget(note_label("For the timing check, play USB audio and move the USB mouse steadily after "
+                                "the password prompt. Bluetooth is excluded. Only timing statistics appear in Last result."))
         self.usb_msg = QLabel("Not run yet. Plays nothing itself: start USB audio first, then run the check.")
         self.usb_msg.setWordWrap(True)
         ul.addWidget(self.usb_msg)

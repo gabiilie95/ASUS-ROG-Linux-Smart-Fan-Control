@@ -125,7 +125,7 @@ class ArchiveTest(unittest.TestCase):
         for name in ("service/rog_fand.py", "service/rog_learn.py", "service/rog_sensors.py",
                      "service/config.example.json", "service/rog-fand.service", "ui/rogcore.py",
                      "ui/rog-panel-qt.desktop", "tools/fans-mid-max.sh", "tools/loadgen.c",
-                     "root-tests/cpu_cap_profiles.py"):
+                     "root-tests/cpu_cap_profiles.py", "service/rog_usb_timing.py"):
             self.assertIn(name, names)
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual([n for n in names if not (REPO / n).is_file()], [], "install.sh lists a file that is not there")

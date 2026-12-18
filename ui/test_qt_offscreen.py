@@ -880,19 +880,19 @@ def tray_model_tests():
                       "50|55": dict(level=45, bad=30, estimate=45, proven=None, stream_h=0.3, evidence_drops=1.9)})
     check(core.validate_fand_sample(fand_sample(learning=new)) is not None
           and fan_auto.learned_text(fand_sample(learning=new)).splitlines() == [
-              "Now: <25 W · <55 °C  +10/10/10", "Safe from ~+15 (90% +30) · 2 drops in 14 h",
+              "Now: <25 W · <55 °C  +10/10/10", "Estimated floor ~+15 (90% +30) · 2 drops in 14 h",
               "Next step down in 25 min of clean audio", "50–110 W · 55–65 °C +45 pts"],
           "learned airflow: breaking point, proven level and evidence of the current situation")
     held = dict(new, level=120, added=[45, 40, 35], estimate=120, proven=None, stream_h=57.7, evidence_drops=1.5,
                 held=True, next_down_s=105900, confidence=0.95)
     check(fan_auto.learned_text(fand_sample(learning=held)).splitlines()[:3] == [
-              "Now: <25 W · <55 °C  +45/40/35", "Safe from ~+120 (95% not proven yet) · 1.5 drops in 57.7 h",
+              "Now: <25 W · <55 °C  +45/40/35", "Estimated floor ~+120 (95% not proven yet) · 1.5 drops in 57.7 h",
               "Holding at the breaking point · next try below in about 29 h"],
           "learned airflow: held at the breaking point until the evidence fades")
     fresh = dict(new, level=0, bad=None, added=[0, 0, 0], estimate=0, proven=None, stream_h=0, evidence_drops=1.0,
                  next_down_s=None, cells={})
     check(fan_auto.learned_text(fand_sample(learning=fresh)).splitlines() == [
-              "Now: <25 W · <55 °C  +0/0/0", "Safe from ~+0 (90% not proven yet) · 1 drop in 0 h", "Nothing added here"]
+              "Now: <25 W · <55 °C  +0/0/0", "Estimated floor ~+0 (90% not proven yet) · 1 drop in 0 h", "Nothing added here"]
           and fan_auto.learned_text(fand_sample(learning=dict(
               {k: v for k, v in fresh.items() if k not in ("estimate", "proven", "stream_h", "evidence_drops")},
               level=120, added=[45, 40, 35], inherited=120))).splitlines()[1] == "Follows a cooler situation",
@@ -1345,6 +1345,9 @@ def main():
     w.tabs.setCurrentIndex(3)
     pump(200)
     screenshot(w, "3-monitor.png")
+    w.tabs.currentWidget().ensureWidgetVisible(w.timing_btn, 20, 200)
+    pump(50)
+    screenshot(w, "3-usb-timing.png")
     w.show_usb(core.parse_usbdrop("USBDROP none\n"))
     check(w.usb_table.rowCount() == 0 and "No USB audio" in w.usb_msg.text(), "none case shown")
     w.show_usb(p)
@@ -1354,6 +1357,9 @@ def main():
     check("pkexec /usr/bin/bash" in w.out.toPlainText() and w.out.toPlainText().count("dry run") >= 1
           and "from this checkout" in w.out.toPlainText(),
           "usb dry-run text: pkexec with an absolute bash, and a note that the checkout's script runs")
+    w.timing_btn.click()
+    check(wait_for(lambda: "rog_usb_timing.py --seconds 30" in w.out.toPlainText() and not w.acting)
+          and "pkexec /usr/bin/python3 -IB" in w.out.toPlainText(), "USB timing check dry run")
     # start monitor in dry run must not run aplay
     busy_before = core.sound_device_busy()
     w.monitor.button.click()
